@@ -56,6 +56,27 @@ void main() {
     },
   );
 
+  test('waiting-board warning metadata is Passenger-only', () async {
+    final enteredAt = DateTime.utc(2026, 11, 15, 12);
+    final request = ride(status: RideRequestStatus.waitingForVehicle)
+        .copyWith(waitingBoardEnteredAt: enteredAt);
+
+    final passengerJson = await backend.rideRequestToJson(request);
+    expect(passengerJson['waitingBoardEnteredAt'], enteredAt.toIso8601String());
+    expect(
+      passengerJson['waitingWarningAt'],
+      enteredAt.add(const Duration(minutes: 5)).toIso8601String(),
+    );
+    expect(passengerJson['waitingWarningRequired'], isA<bool>());
+    expect(passengerJson['cancellationReason'], isNull);
+
+    final driverJson = await backend.driverRideRequestToJson(request);
+    expect(driverJson.containsKey('waitingBoardEnteredAt'), isFalse);
+    expect(driverJson.containsKey('waitingWarningAt'), isFalse);
+    expect(driverJson.containsKey('waitingWarningRequired'), isFalse);
+    expect(driverJson.containsKey('cancellationReason'), isFalse);
+  });
+
   test(
     'Driver pickup payload includes resolved display and GPS coordinates',
     () {

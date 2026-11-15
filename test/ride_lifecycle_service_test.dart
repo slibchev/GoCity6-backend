@@ -161,6 +161,7 @@ class AtomicReservedCancellationFakeRideRequestRepository
   Future<RideRequest> cancelReservedRide({
     required String rideId,
     required DateTime cancelledAt,
+    required RideCancellationReason cancellationReason,
   }) async {
     atomicReservedCancellationCalled = true;
     cancelledRideId = rideId;
@@ -178,7 +179,9 @@ class AtomicReservedCancellationFakeRideRequestRepository
       throw StateError('Test ride not found.');
     }
 
-    return ride.transitionTo(RideRequestStatus.cancelled);
+    return ride
+        .transitionTo(RideRequestStatus.cancelled)
+        .copyWith(cancellationReason: cancellationReason);
   }
 }
 
@@ -291,6 +294,7 @@ void main() {
     final result = await service.cancelRide('ride-001');
 
     expect(result.status, RideRequestStatus.cancelled);
+    expect(result.cancellationReason, RideCancellationReason.customerCancelled);
   });
   test(
     'cancelRide uses atomic cancellation for accepted assigned ride',
@@ -322,6 +326,10 @@ void main() {
       expect(repository.atomicCancelledRide?.assignedDriverId, 'driver-001');
       expect(repository.atomicCancelledRide?.assignedVehicleId, 'vehicle-001');
       expect(repository.atomicCancelledAt, cancelledAt);
+      expect(
+        repository.atomicCancelledRide?.cancellationReason,
+        RideCancellationReason.customerCancelled,
+      );
 
       expect(result.status, RideRequestStatus.cancelled);
     },
@@ -399,6 +407,10 @@ void main() {
       expect(repository.cancelledRideId, 'ride-001');
       expect(repository.atomicCancelledAt, cancelledAt);
       expect(result.status, RideRequestStatus.cancelled);
+      expect(
+        result.cancellationReason,
+        RideCancellationReason.customerCancelled,
+      );
     },
   );
 

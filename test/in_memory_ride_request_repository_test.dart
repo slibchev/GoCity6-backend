@@ -7,6 +7,7 @@ void main() {
   RideRequest createRide({
     required String id,
     RideRequestStatus status = RideRequestStatus.waitingForVehicle,
+    RideCancellationReason? cancellationReason,
     String? assignedDriverId,
     String? assignedVehicleId,
   }) {
@@ -17,6 +18,7 @@ void main() {
       passengers: 1,
       requestedAt: DateTime(2026, 9, 26, 17, 0),
       status: status,
+      cancellationReason: cancellationReason,
       assignedDriverId: assignedDriverId,
       assignedVehicleId: assignedVehicleId,
     );
@@ -40,7 +42,7 @@ void main() {
     expect(result, isNull);
   });
 
-  test('save stores a new ride', () async {
+  test('save stores a new waiting ride with its first entry time', () async {
     final repository = InMemoryRideRequestRepository();
 
     final ride = createRide(id: 'ride-001');
@@ -49,8 +51,53 @@ void main() {
 
     final stored = await repository.findById('ride-001');
 
-    expect(stored, same(ride));
+    expect(stored?.id, ride.id);
+    expect(stored?.waitingBoardEnteredAt, isNotNull);
   });
+
+  test(
+    'waiting board entry time is first-entry only and legacy null is safe',
+    () async {
+      final enteredAt = DateTime.utc(2026, 11, 15, 12);
+      final repository = InMemoryRideRequestRepository.withClock(
+        clock: () => enteredAt,
+      );
+      final pendingRide = createRide(
+        id: 'new-ride',
+        status: RideRequestStatus.pending,
+      );
+
+      await repository.save(pendingRide);
+      await repository.save(
+        pendingRide.transitionTo(RideRequestStatus.waitingForVehicle),
+      );
+      final firstWaiting = await repository.findById('new-ride');
+      expect(firstWaiting?.waitingBoardEnteredAt, enteredAt);
+
+      await repository.save(
+        firstWaiting!.transitionTo(RideRequestStatus.reserved),
+      );
+      await repository.save(
+        (await repository.findById('new-ride'))!
+            .transitionTo(RideRequestStatus.waitingForVehicle),
+      );
+      expect(
+        (await repository.findById('new-ride'))?.waitingBoardEnteredAt,
+        enteredAt,
+      );
+
+      final legacyRide = createRide(id: 'legacy');
+      final legacyRepository = InMemoryRideRequestRepository.withClock(
+        initialRides: [legacyRide],
+        clock: () => enteredAt,
+      );
+      await legacyRepository.save(legacyRide);
+      expect(
+        (await legacyRepository.findById('legacy'))?.waitingBoardEnteredAt,
+        isNull,
+      );
+    },
+  );
 
   test('save replaces ride with the same id', () async {
     final originalRide = createRide(id: 'ride-001');
@@ -64,6 +111,73 @@ void main() {
     final stored = await repository.findById('ride-001');
 
     expect(stored?.status, RideRequestStatus.accepted);
+  });
+
+  test('save preserves established cancellation reasons', () async {
+    final customerCancelled = createRide(
+      id: 'customer-cancelled',
+      status: RideRequestStatus.cancelled,
+      cancellationReason: RideCancellationReason.customerCancelled,
+    );
+    final noVehicleFound = createRide(
+      id: 'no-vehicle-found',
+      status: RideRequestStatus.cancelled,
+      cancellationReason: RideCancellationReason.noVehicleFound,
+    );
+    final firstReasonMissing = createRide(
+      id: 'first-reason-missing',
+      status: RideRequestStatus.cancelled,
+    );
+    final repository = InMemoryRideRequestRepository([
+      customerCancelled,
+      noVehicleFound,
+      firstReasonMissing,
+    ]);
+
+    await repository.save(
+      createRide(
+        id: customerCancelled.id,
+        status: RideRequestStatus.cancelled,
+        cancellationReason: RideCancellationReason.noVehicleFound,
+      ).copyWith(passengers: 2),
+    );
+    await repository.save(
+      createRide(
+        id: customerCancelled.id,
+        status: RideRequestStatus.cancelled,
+      ).copyWith(passengers: 3),
+    );
+    await repository.save(
+      createRide(
+        id: noVehicleFound.id,
+        status: RideRequestStatus.cancelled,
+        cancellationReason: RideCancellationReason.customerCancelled,
+      ),
+    );
+    await repository.save(
+      createRide(
+        id: firstReasonMissing.id,
+        status: RideRequestStatus.cancelled,
+        cancellationReason: RideCancellationReason.noVehicleFound,
+      ),
+    );
+
+    final savedCustomerCancellation = (await repository.findById(
+      customerCancelled.id,
+    ))!;
+    expect(
+      savedCustomerCancellation.cancellationReason,
+      RideCancellationReason.customerCancelled,
+    );
+    expect(savedCustomerCancellation.passengers, 3);
+    expect(
+      (await repository.findById(noVehicleFound.id))?.cancellationReason,
+      RideCancellationReason.noVehicleFound,
+    );
+    expect(
+      (await repository.findById(firstReasonMissing.id))?.cancellationReason,
+      RideCancellationReason.noVehicleFound,
+    );
   });
 
   test(

@@ -145,6 +145,10 @@ void main() {
     expect(body['passengers'], 2);
     expect(body['hasLuggage'], isTrue);
     expect(body['status'], 'waitingForVehicle');
+    expect(body['waitingBoardEnteredAt'], isNotNull);
+    expect(body['waitingWarningAt'], isNotNull);
+    expect(body['waitingWarningRequired'], isFalse);
+    expect(body['cancellationReason'], isNull);
     expect(body['dispatchRound'], 1);
     expect(body['driverBonusMinor'], 0);
     expect(body['bonusDecision'], 'not_offered');
@@ -293,6 +297,15 @@ void main() {
     expect(body['passengers'], 1);
     expect(body['hasLuggage'], isFalse);
     expect(body['status'], 'waitingForVehicle');
+    expect(body['waitingWarningRequired'], isFalse);
+    expect(body['cancellationReason'], isNull);
+    final firstEnteredAt = body['waitingBoardEnteredAt'];
+
+    final repeatedResponse = await get(Uri.parse('$host/rides/$rideId'));
+    final repeatedBody =
+        jsonDecode(repeatedResponse.body) as Map<String, dynamic>;
+    expect(repeatedBody['waitingBoardEnteredAt'], firstEnteredAt);
+    expect(repeatedBody['waitingWarningAt'], body['waitingWarningAt']);
   });
 
   test('GET ride does not expose pickup GPS coordinates', () async {
@@ -391,6 +404,7 @@ void main() {
 
     expect(body['id'], rideId);
     expect(body['status'], 'cancelled');
+    expect(body['cancellationReason'], 'customer_cancelled');
   });
 
   test('POST ride cancel returns 404 for missing ride', () async {

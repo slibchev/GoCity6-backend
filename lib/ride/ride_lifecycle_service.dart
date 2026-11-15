@@ -5,6 +5,7 @@ import 'ride_request_status.dart';
 import 'atomic_ride_completion_repository.dart';
 import 'atomic_ride_cancellation_repository.dart';
 import 'atomic_reserved_ride_cancellation_repository.dart';
+import 'atomic_waiting_board_cancellation_repository.dart';
 
 enum RideLifecycleConflict {
   rideAlreadyExists,
@@ -63,8 +64,7 @@ class RideLifecycleService {
     );
 
     await repository.save(submittedRide);
-
-    return submittedRide;
+    return await repository.findById(submittedRide.id) ?? submittedRide;
   }
 
   Future<RideRequest> submitPendingRide(RideRequest request) async {
@@ -107,12 +107,29 @@ class RideLifecycleService {
       );
     }
 
-    final cancelledRide = ride.transitionTo(RideRequestStatus.cancelled);
+    final cancelledRide = ride
+        .transitionTo(RideRequestStatus.cancelled)
+        .copyWith(cancellationReason: RideCancellationReason.customerCancelled);
+    if (ride.status == RideRequestStatus.waitingForVehicle &&
+        repository is AtomicWaitingBoardCancellationRepository) {
+      try {
+        return await (repository as AtomicWaitingBoardCancellationRepository)
+            .cancelWaitingBoardRide(rideId: ride.id);
+      } on AtomicWaitingBoardCancellationConflictException {
+        throw const RideLifecycleConflictException(
+          RideLifecycleConflict.rideCancellationConflict,
+        );
+      }
+    }
     if (ride.status == RideRequestStatus.reserved &&
         repository is AtomicReservedRideCancellationRepository) {
       try {
         return await (repository as AtomicReservedRideCancellationRepository)
-            .cancelReservedRide(rideId: ride.id, cancelledAt: now().toUtc());
+            .cancelReservedRide(
+              rideId: ride.id,
+              cancelledAt: now().toUtc(),
+              cancellationReason: RideCancellationReason.customerCancelled,
+            );
       } on AtomicReservedRideCancellationConflictException {
         throw const RideLifecycleConflictException(
           RideLifecycleConflict.rideCancellationConflict,

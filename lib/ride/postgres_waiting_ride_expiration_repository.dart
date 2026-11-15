@@ -119,7 +119,8 @@ final class PostgresWaitingRideExpirationRepository
         final cancelledResult = await transaction.execute(
           Sql.named('''
             UPDATE rides
-            SET status = 'cancelled'
+            SET status = 'cancelled',
+                cancellation_reason = 'no_vehicle_found'
             WHERE id = @rideId
               AND status = 'waitingForVehicle'
               AND assigned_driver_id IS NULL

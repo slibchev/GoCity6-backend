@@ -42,5 +42,6 @@ abstract interface class AtomicReservedRideCancellationRepository {
   Future<RideRequest> cancelReservedRide({
     required String rideId,
     required DateTime cancelledAt,
+    required RideCancellationReason cancellationReason,
   });
 }

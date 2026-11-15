@@ -26,6 +26,7 @@ import 'package:gocity6_backend/ride/ride_destination_coordinates.dart';
 import 'package:gocity6_backend/ride/driver_ride_pickup_json.dart';
 import 'package:gocity6_backend/ride/resolve_pickup_display_address.dart';
 import 'package:gocity6_backend/ride/ride_submission_payload.dart';
+import 'package:gocity6_backend/ride/waiting_board_status.dart';
 
 import 'package:gocity6_backend/ride/ride_dispatch_service.dart';
 
@@ -262,6 +263,7 @@ Future<Map<String, dynamic>> rideRequestToJson(
   RideRequest ride, {
 
   AssignedDriverInfoService? assignedDriverInfoService,
+  bool includeWaitingBoardStatus = true,
 }) async {
   final driverInfo = await assignedDriverInfoService?.findForRide(ride);
 
@@ -281,6 +283,9 @@ Future<Map<String, dynamic>> rideRequestToJson(
     'requestedAt': ride.requestedAt.toUtc().toIso8601String(),
 
     'status': ride.status.name,
+
+    if (includeWaitingBoardStatus) ...waitingBoardStatusJson(ride),
+
     'dispatchRound': ride.dispatchRound,
 
     'driverBonusMinor': ride.driverBonusMinor,
@@ -315,6 +320,7 @@ Future<Map<String, dynamic>> driverRideRequestToJson(
     ...await rideRequestToJson(
       ride,
       assignedDriverInfoService: assignedDriverInfoService,
+      includeWaitingBoardStatus: false,
     ),
     ...driverRidePickupJson(ride),
   };

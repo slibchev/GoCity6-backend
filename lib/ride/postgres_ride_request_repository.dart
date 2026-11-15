@@ -12,6 +12,7 @@ import 'ride_request_repository.dart';
 import 'ride_request_status.dart';
 import 'atomic_ride_cancellation_repository.dart';
 import 'atomic_reserved_ride_cancellation_repository.dart';
+import 'atomic_waiting_board_cancellation_repository.dart';
 import '../geography/district_matcher.dart';
 import '../dispatch/driver_offer_action_outbox_repository.dart';
 import '../dispatch/postgres_driver_offer_action_outbox_repository.dart';
@@ -23,6 +24,7 @@ class PostgresRideRequestRepository
         DurableAutomaticDispatchSubmissionRepository,
         AtomicRideCancellationRepository,
         AtomicReservedRideCancellationRepository,
+        AtomicWaitingBoardCancellationRepository,
         AtomicRideCompletionRepository {
   final Session database;
   final DistrictMatcher? districtMatcher;
@@ -60,6 +62,8 @@ class PostgresRideRequestRepository
           has_luggage,
 
           requested_at,
+          waiting_board_entered_at,
+          cancellation_reason,
           client_request_id,
           passenger_id,
 
@@ -149,6 +153,8 @@ class PostgresRideRequestRepository
           has_luggage,
 
           requested_at,
+          waiting_board_entered_at,
+          cancellation_reason,
           client_request_id,
           passenger_id,
 
@@ -173,7 +179,6 @@ class PostgresRideRequestRepository
           commission_amount_minor,
 
           completed_by_driver_id,
-
           completed_at
 
         FROM rides
@@ -206,6 +211,8 @@ class PostgresRideRequestRepository
           passengers,
           has_luggage,
           requested_at,
+          waiting_board_entered_at,
+          cancellation_reason,
           client_request_id,
           passenger_id,
           status,
@@ -290,7 +297,9 @@ class PostgresRideRequestRepository
 
           completed_by_driver_id,
 
-          completed_at
+          completed_at,
+
+          cancellation_reason
 
         )
 
@@ -342,7 +351,9 @@ class PostgresRideRequestRepository
 
           @completedByDriverId,
 
-          @completedAt
+          @completedAt,
+
+          @cancellationReason
 
         )
 
@@ -397,7 +408,12 @@ class PostgresRideRequestRepository
 
           completed_by_driver_id = EXCLUDED.completed_by_driver_id,
 
-          completed_at = EXCLUDED.completed_at
+          completed_at = EXCLUDED.completed_at,
+
+          cancellation_reason = COALESCE(
+            rides.cancellation_reason,
+            EXCLUDED.cancellation_reason
+          )
 
       '''),
 
@@ -421,6 +437,8 @@ class PostgresRideRequestRepository
         'hasLuggage': request.hasLuggage,
 
         'requestedAt': request.requestedAt.toUtc(),
+
+        'cancellationReason': request.cancellationReason?.databaseValue,
 
         'clientRequestId': request.clientRequestId,
 
@@ -675,7 +693,9 @@ class PostgresRideRequestRepository
 
           completed_by_driver_id,
 
-          completed_at
+          completed_at,
+          waiting_board_entered_at,
+          cancellation_reason
 
       '''),
 
@@ -695,6 +715,31 @@ class PostgresRideRequestRepository
     }
 
     return _rideFromRow(result.first.toColumnMap());
+  }
+
+  @override
+  Future<RideRequest> cancelWaitingBoardRide({required String rideId}) async {
+    // A single conditional UPDATE serializes with the 30-minute expiry worker.
+    // If expiry or acceptance wins first, the status predicate prevents this
+    // request from overwriting the resulting state or cancellation reason.
+    final result = await database.execute(
+      Sql.named('''
+        UPDATE rides
+        SET status = 'cancelled',
+            cancellation_reason = 'customer_cancelled'
+        WHERE id = @rideId
+          AND status = 'waitingForVehicle'
+          AND assigned_driver_id IS NULL
+          AND assigned_vehicle_id IS NULL
+        RETURNING *
+      '''),
+      parameters: {'rideId': rideId},
+    );
+
+    if (result.isEmpty) {
+      throw const AtomicWaitingBoardCancellationConflictException();
+    }
+    return _rideFromRow(result.single.toColumnMap());
   }
 
   @override
@@ -1050,7 +1095,8 @@ class PostgresRideRequestRepository
       final cancelledRideResult = await transaction.execute(
         Sql.named('''
         UPDATE rides
-        SET status = 'cancelled'
+        SET status = 'cancelled',
+            cancellation_reason = @cancellationReason
         WHERE id = @rideId
           AND status IN ('accepted', 'driverArriving')
           AND assigned_driver_id = @driverId
@@ -1082,12 +1128,15 @@ class PostgresRideRequestRepository
           commission_rate_bps,
           commission_amount_minor,
           completed_by_driver_id,
-          completed_at
+          completed_at,
+          waiting_board_entered_at,
+          cancellation_reason
       '''),
         parameters: {
           'rideId': cancelledRide.id,
           'driverId': driverId,
           'vehicleId': vehicleId,
+          'cancellationReason': cancelledRide.cancellationReason?.databaseValue,
         },
       );
 
@@ -1225,6 +1274,7 @@ class PostgresRideRequestRepository
   Future<RideRequest> cancelReservedRide({
     required String rideId,
     required DateTime cancelledAt,
+    required RideCancellationReason cancellationReason,
   }) {
     final effectiveCancelledAt = cancelledAt.toUtc();
     final transactionDatabase = database as SessionExecutor;
@@ -1447,7 +1497,8 @@ class PostgresRideRequestRepository
       final cancelledRideResult = await transaction.execute(
         Sql.named('''
         UPDATE rides
-        SET status = 'cancelled'
+        SET status = 'cancelled',
+            cancellation_reason = @cancellationReason
         WHERE id = @rideId
           AND status = 'reserved'
           AND assigned_driver_id IS NULL
@@ -1477,9 +1528,14 @@ class PostgresRideRequestRepository
           commission_rate_bps,
           commission_amount_minor,
           completed_by_driver_id,
-          completed_at
+          completed_at,
+          waiting_board_entered_at,
+          cancellation_reason
       '''),
-        parameters: {'rideId': rideId},
+        parameters: {
+          'rideId': rideId,
+          'cancellationReason': cancellationReason.databaseValue,
+        },
       );
 
       if (cancelledRideResult.isEmpty) {
@@ -1914,7 +1970,11 @@ class PostgresRideRequestRepository
 
             completed_by_driver_id,
 
-            completed_at
+            completed_at,
+
+            waiting_board_entered_at,
+
+            cancellation_reason
 
         '''),
 
@@ -2212,6 +2272,13 @@ class PostgresRideRequestRepository
       hasLuggage: row['has_luggage'] as bool,
 
       requestedAt: (row['requested_at'] as DateTime).toUtc(),
+
+      waitingBoardEnteredAt: (row['waiting_board_entered_at'] as DateTime?)
+          ?.toUtc(),
+
+      cancellationReason: RideCancellationReason.fromDatabaseValue(
+        row['cancellation_reason'] as String?,
+      ),
 
       clientRequestId: row['client_request_id'] as String?,
 

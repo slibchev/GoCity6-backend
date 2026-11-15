@@ -195,10 +195,10 @@ else {
 }
 
 $migrationFiles = @(Get-ChildItem -LiteralPath $migrationDirectory -Filter '*.sql' -File | Sort-Object Name)
-if ($migrationFiles.Count -ne 25) {
-    throw "Expected exactly migrations 001-025; found $($migrationFiles.Count)."
+if ($migrationFiles.Count -ne 26) {
+    throw "Expected exactly migrations 001-026; found $($migrationFiles.Count)."
 }
-for ($index = 0; $index -lt 25; $index++) {
+for ($index = 0; $index -lt 26; $index++) {
     $expectedPrefix = '{0:D3}_' -f ($index + 1)
     if (-not $migrationFiles[$index].Name.StartsWith($expectedPrefix)) {
         throw "Migration sequence is incomplete or out of order at $expectedPrefix"
@@ -362,9 +362,9 @@ try {
     $migrationOutput = & $psql @migrationArgs 2>&1
     $migrationExitCode = $LASTEXITCODE
     if ($migrationExitCode -ne 0) {
-        throw 'The ordered 001-025 migration transaction failed; PostgreSQL rolled it back.'
+        throw 'The ordered 001-026 migration transaction failed; PostgreSQL rolled it back.'
     }
-Write-Output 'Migrations 001-025 transaction: PASS'
+Write-Output 'Migrations 001-026 transaction: PASS'
 }
 finally {
     $ErrorActionPreference = $previousErrorActionPreference
@@ -386,7 +386,7 @@ $signatureSql = @'
 SELECT 'column:' || table_name || '.' || column_name
 FROM information_schema.columns
 WHERE table_schema='public' AND (
-    (table_name='rides' AND column_name IN ('pickup_display_address','destination_latitude','destination_longitude','manual_acceptance_shift_id')) OR
+    (table_name='rides' AND column_name IN ('pickup_display_address','destination_latitude','destination_longitude','manual_acceptance_shift_id','waiting_board_entered_at','cancellation_reason')) OR
     (table_name='ride_offers' AND column_name IN ('dispatch_district_object_id','dispatch_district_entered_at','eta_seconds','distance_meters')) OR
     (table_name='driver_queue_states' AND column_name IN ('gps_fix_at','pending_break_request_id','active_break_request_id','has_customer_cancellation_priority','pending_district_last_seen_at')) OR
     (table_name='driver_offer_action_outbox' AND column_name IN ('ride_id','action','redispatch_status')) OR
@@ -402,8 +402,11 @@ UNION ALL SELECT 'constraint:' || conname FROM pg_constraint WHERE conname IN (
     'ride_offers_route_metrics_pair_check',
     'ride_offers_dispatch_district_pair_check',
     'rides_manual_acceptance_queue_snapshot_check',
-    'rides_destination_coordinates_pair_and_range_check'
+    'rides_destination_coordinates_pair_and_range_check',
+    'rides_cancellation_reason_check'
 )
+UNION ALL SELECT 'function:set_rides_waiting_board_entered_at' WHERE to_regprocedure('public.set_rides_waiting_board_entered_at()') IS NOT NULL
+UNION ALL SELECT 'trigger:rides_set_waiting_board_entered_at' FROM pg_trigger WHERE tgname='rides_set_waiting_board_entered_at' AND NOT tgisinternal
 UNION ALL SELECT 'index:' || c.relname
 FROM pg_index i JOIN pg_class c ON c.oid=i.indexrelid
 WHERE c.relname IN (
@@ -419,6 +422,8 @@ $expectedSignatures = @(
     'column:rides.destination_latitude',
     'column:rides.destination_longitude',
     'column:rides.manual_acceptance_shift_id',
+    'column:rides.waiting_board_entered_at',
+    'column:rides.cancellation_reason',
     'column:ride_offers.dispatch_district_object_id',
     'column:ride_offers.dispatch_district_entered_at',
     'column:driver_queue_states.gps_fix_at',
@@ -441,6 +446,9 @@ $expectedSignatures = @(
     'constraint:ride_offers_dispatch_district_pair_check',
     'constraint:rides_manual_acceptance_queue_snapshot_check',
     'constraint:rides_destination_coordinates_pair_and_range_check',
+    'constraint:rides_cancellation_reason_check',
+    'function:set_rides_waiting_board_entered_at',
+    'trigger:rides_set_waiting_board_entered_at',
     'index:driver_offer_action_outbox_initial_ride_unique_idx',
     'index:driver_offer_action_outbox_offer_id_unique_idx',
     'index:driver_offer_action_outbox_ready_idx',

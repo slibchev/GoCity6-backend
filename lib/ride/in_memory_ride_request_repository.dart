@@ -47,7 +47,25 @@ class InMemoryRideRequestRepository implements RideRequestRepository {
 
   @override
   Future<void> save(RideRequest request) async {
-    _rides[request.id] = request;
+    final existing = _rides[request.id];
+    var saved = request;
+
+    if (saved.waitingBoardEnteredAt == null &&
+        existing?.waitingBoardEnteredAt != null) {
+      saved = saved.copyWith(
+        waitingBoardEnteredAt: existing!.waitingBoardEnteredAt,
+      );
+    } else if (saved.waitingBoardEnteredAt == null &&
+        saved.status == RideRequestStatus.waitingForVehicle &&
+        (existing == null ||
+            existing.status != RideRequestStatus.waitingForVehicle)) {
+      saved = saved.copyWith(waitingBoardEnteredAt: clock().toUtc());
+    }
+
+    if (existing?.cancellationReason != null) {
+      saved = saved.copyWith(cancellationReason: existing!.cancellationReason);
+    }
+    _rides[request.id] = saved;
   }
 
   @override

@@ -43,6 +43,30 @@ enum RideBonusDecision {
   }
 }
 
+/// The established reason for cancelling a ride, when it is known.
+///
+/// Older rows and cancellation paths without reliable cause remain null.
+enum RideCancellationReason {
+  customerCancelled('customer_cancelled'),
+  noVehicleFound('no_vehicle_found');
+
+  const RideCancellationReason(this.databaseValue);
+
+  final String databaseValue;
+
+  static RideCancellationReason? fromDatabaseValue(String? value) {
+    if (value == null) return null;
+    return RideCancellationReason.values.firstWhere(
+      (reason) => reason.databaseValue == value,
+      orElse: () => throw ArgumentError.value(
+        value,
+        'value',
+        'Unknown ride cancellation reason.',
+      ),
+    );
+  }
+}
+
 class RideRequest {
   static const int normalDispatchRound = 1;
   static const int bonusDispatchRound = 2;
@@ -66,7 +90,9 @@ class RideRequest {
   final bool hasLuggage;
 
   final DateTime requestedAt;
+  final DateTime? waitingBoardEnteredAt;
   final RideRequestStatus status;
+  final RideCancellationReason? cancellationReason;
 
   final String? assignedDriverId;
   final String? assignedVehicleId;
@@ -97,7 +123,9 @@ class RideRequest {
     required this.passengers,
     this.hasLuggage = false,
     required this.requestedAt,
+    this.waitingBoardEnteredAt,
     this.status = RideRequestStatus.pending,
+    this.cancellationReason,
     this.assignedDriverId,
     this.assignedVehicleId,
     this.dispatchRound = normalDispatchRound,
@@ -140,6 +168,8 @@ class RideRequest {
     int? passengers,
     bool? hasLuggage,
     DateTime? requestedAt,
+    Object? waitingBoardEnteredAt = _notProvided,
+    RideCancellationReason? cancellationReason,
     Object? assignedDriverId = _notProvided,
     Object? assignedVehicleId = _notProvided,
     int? dispatchRound,
@@ -176,7 +206,11 @@ class RideRequest {
       passengers: passengers ?? this.passengers,
       hasLuggage: hasLuggage ?? this.hasLuggage,
       requestedAt: requestedAt ?? this.requestedAt,
+      waitingBoardEnteredAt: identical(waitingBoardEnteredAt, _notProvided)
+          ? this.waitingBoardEnteredAt
+          : waitingBoardEnteredAt as DateTime?,
       status: status,
+      cancellationReason: cancellationReason ?? this.cancellationReason,
       assignedDriverId: identical(assignedDriverId, _notProvided)
           ? this.assignedDriverId
           : assignedDriverId as String?,
@@ -222,7 +256,9 @@ class RideRequest {
       passengers: passengers,
       hasLuggage: hasLuggage,
       requestedAt: requestedAt,
+      waitingBoardEnteredAt: waitingBoardEnteredAt,
       status: newStatus,
+      cancellationReason: cancellationReason,
       assignedDriverId: assignedDriverId,
       assignedVehicleId: assignedVehicleId,
       dispatchRound: dispatchRound,
