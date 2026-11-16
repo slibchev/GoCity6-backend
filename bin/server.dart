@@ -63,6 +63,7 @@ import 'package:gocity6_backend/dispatch/driver_shift_end_service.dart';
 import 'package:gocity6_backend/dispatch/postgres_driver_assigned_vehicle_repository.dart';
 
 import 'package:gocity6_backend/routing/google_route_estimator.dart';
+import 'package:gocity6_backend/routing/google_reverse_geocode_api.dart';
 import 'package:gocity6_backend/routing/google_reverse_geocoder.dart';
 import 'package:gocity6_backend/routing/google_route_api.dart';
 
@@ -431,6 +432,8 @@ void main(List<String> args) async {
 
   final router = Router();
   final routeApi = GoogleRouteApi(apiKey: apiKey);
+  final reverseGeocoder = GoogleReverseGeocoder(apiKey: apiKey);
+  final reverseGeocodeApi = GoogleReverseGeocodeApi(geocoder: reverseGeocoder);
 
   final rideStorage = Platform.environment['CITY6_RIDE_STORAGE'] ?? 'memory';
 
@@ -571,7 +574,7 @@ void main(List<String> args) async {
     );
 
     routeEstimator = GoogleRouteEstimator(apiKey: apiKey);
-    pickupReverseGeocoder = GoogleReverseGeocoder(apiKey: apiKey);
+    pickupReverseGeocoder = reverseGeocoder;
     final driverJwtSecret = Platform.environment['CITY6_DRIVER_JWT_SECRET'];
 
     if (driverJwtSecret == null || driverJwtSecret.isEmpty) {
@@ -2772,6 +2775,7 @@ void main(List<String> args) async {
     }
   });
   router.post('/route', routeApi.handle);
+  router.post('/places/reverse-geocode', reverseGeocodeApi.handle);
 
   router.post('/places/autocomplete', (Request request) async {
     try {

@@ -118,6 +118,19 @@ void main() {
     expect(body['error'], 'Input is required.');
   });
 
+  test('Reverse geocoding requires a complete coordinate pair', () async {
+    final response = await post(
+      Uri.parse('$host/places/reverse-geocode'),
+      headers: {'Content-Type': 'application/json'},
+      body: jsonEncode({'latitude': 42.6977}),
+    );
+
+    expect(response.statusCode, 400);
+    expect(jsonDecode(response.body), {
+      'error': 'A complete WGS84 coordinate pair is required.',
+    });
+  });
+
   test('Unknown route returns 404', () async {
     final response = await get(Uri.parse('$host/foobar'));
 

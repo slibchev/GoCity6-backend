@@ -4,6 +4,8 @@ import 'dart:convert';
 import 'package:http/http.dart' as http;
 import 'package:shelf/shelf.dart';
 
+import 'wgs84_coordinates.dart';
+
 class RouteCalculationTimeoutException implements Exception {
   const RouteCalculationTimeoutException();
 }
@@ -34,13 +36,27 @@ class GoogleRouteApi {
         final destination = body['destination'] as String?;
         final pickupPlaceId = body['pickupPlaceId'] as String?;
         final destinationPlaceId = body['destinationPlaceId'] as String?;
-        final pickupLatitude = (body['pickupLatitude'] as num?)?.toDouble();
-        final pickupLongitude = (body['pickupLongitude'] as num?)?.toDouble();
+        final Wgs84Coordinates? pickupCoordinates;
+        final Wgs84Coordinates? destinationCoordinates;
+        try {
+          pickupCoordinates = Wgs84Coordinates.parseJson(
+            body,
+            latitudeKey: 'pickupLatitude',
+            longitudeKey: 'pickupLongitude',
+          );
+          destinationCoordinates = Wgs84Coordinates.parseJson(
+            body,
+            latitudeKey: 'destinationLatitude',
+            longitudeKey: 'destinationLongitude',
+          );
+        } on InvalidWgs84CoordinatesException {
+          return _invalidCoordinatesResponse();
+        }
 
-        if (pickup == null ||
-            pickup.trim().isEmpty ||
-            destination == null ||
-            destination.trim().isEmpty) {
+        if ((pickupCoordinates == null &&
+                (pickup == null || pickup.trim().isEmpty)) ||
+            (destinationCoordinates == null &&
+                (destination == null || destination.trim().isEmpty))) {
           return Response(
             400,
             body: jsonEncode({'error': 'Pickup and destination are required.'}),
@@ -49,13 +65,15 @@ class GoogleRouteApi {
         }
 
         final result = await _calculateRoute(
-          pickup,
-          destination,
+          pickup ?? '',
+          destination ?? '',
           deadline,
           pickupPlaceId: pickupPlaceId,
           destinationPlaceId: destinationPlaceId,
-          pickupLatitude: pickupLatitude,
-          pickupLongitude: pickupLongitude,
+          pickupLatitude: pickupCoordinates?.latitude,
+          pickupLongitude: pickupCoordinates?.longitude,
+          destinationLatitude: destinationCoordinates?.latitude,
+          destinationLongitude: destinationCoordinates?.longitude,
         );
 
         return Response.ok(
@@ -63,6 +81,8 @@ class GoogleRouteApi {
           headers: {'Content-Type': 'application/json'},
         );
       });
+    } on InvalidWgs84CoordinatesException {
+      return _invalidCoordinatesResponse();
     } on RouteCalculationTimeoutException {
       return _timeoutResponse();
     } catch (error) {
@@ -85,6 +105,14 @@ class GoogleRouteApi {
     headers: {'Content-Type': 'application/json'},
   );
 
+  Response _invalidCoordinatesResponse() => Response(
+    400,
+    body: jsonEncode({
+      'error': 'Coordinates must be supplied as a valid WGS84 pair.',
+    }),
+    headers: {'Content-Type': 'application/json'},
+  );
+
   Future<Map<String, dynamic>> _calculateRoute(
     String pickup,
     String destination,
@@ -93,6 +121,8 @@ class GoogleRouteApi {
     String? destinationPlaceId,
     double? pickupLatitude,
     double? pickupLongitude,
+    double? destinationLatitude,
+    double? destinationLongitude,
   }) async {
     final origin = await _buildRouteWaypoint(
       address: pickup,
@@ -105,6 +135,8 @@ class GoogleRouteApi {
       address: destination,
       deadline: deadline,
       placeId: destinationPlaceId,
+      latitude: destinationLatitude,
+      longitude: destinationLongitude,
     );
 
     final response = await _send(

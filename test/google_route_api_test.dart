@@ -29,22 +29,26 @@ const _routeResponse = {
 
 Request _routeRequest({
   String pickup = 'Sofia Center',
-  String destination = 'Sofia Airport',
+  String? destination = 'Sofia Airport',
   String? pickupPlaceId,
   String? destinationPlaceId,
   double? pickupLatitude,
   double? pickupLongitude,
+  double? destinationLatitude,
+  double? destinationLongitude,
 }) {
   return Request(
     'POST',
     Uri.parse('http://localhost/route'),
     body: jsonEncode({
       'pickup': pickup,
-      'destination': destination,
+      'destination': ?destination,
       'pickupPlaceId': ?pickupPlaceId,
       'destinationPlaceId': ?destinationPlaceId,
       'pickupLatitude': ?pickupLatitude,
       'pickupLongitude': ?pickupLongitude,
+      'destinationLatitude': ?destinationLatitude,
+      'destinationLongitude': ?destinationLongitude,
     }),
   );
 }
@@ -52,11 +56,13 @@ Request _routeRequest({
 Future<Response> _sendRoute(
   GoogleRouteApi api, {
   String pickup = 'Sofia Center',
-  String destination = 'Sofia Airport',
+  String? destination = 'Sofia Airport',
   String? pickupPlaceId,
   String? destinationPlaceId,
   double? pickupLatitude,
   double? pickupLongitude,
+  double? destinationLatitude,
+  double? destinationLongitude,
 }) {
   return api.handle(
     _routeRequest(
@@ -66,6 +72,8 @@ Future<Response> _sendRoute(
       destinationPlaceId: destinationPlaceId,
       pickupLatitude: pickupLatitude,
       pickupLongitude: pickupLongitude,
+      destinationLatitude: destinationLatitude,
+      destinationLongitude: destinationLongitude,
     ),
   );
 }
@@ -129,6 +137,169 @@ void main() {
       expect(requestedUris.first.queryParameters['address'], 'Sofia Center');
       expect(requestedUris.last.host, 'routes.googleapis.com');
 
+      client.close();
+    },
+  );
+
+  test(
+    'uses exact pickup and destination coordinates as route waypoints',
+    () async {
+      final client = MockClient((request) async {
+        expect(request.url.host, 'routes.googleapis.com');
+        final sentBody = jsonDecode(request.body) as Map<String, dynamic>;
+        expect(sentBody['origin'], {
+          'location': {
+            'latLng': {'latitude': 42.6977, 'longitude': 23.3219},
+          },
+        });
+        expect(sentBody['destination'], {
+          'location': {
+            'latLng': {'latitude': 42.65, 'longitude': 23.38},
+          },
+        });
+        return http.Response(jsonEncode(_routeResponse), 200);
+      });
+      final api = GoogleRouteApi(apiKey: 'test-key', client: client);
+
+      final response = await _sendRoute(
+        api,
+        pickup: '',
+        pickupLatitude: 42.6977,
+        pickupLongitude: 23.3219,
+        destination: null,
+        destinationLatitude: 42.65,
+        destinationLongitude: 23.38,
+      );
+
+      expect(response.statusCode, 200);
+      expect(await _responseJson(response), {
+        'distanceKm': 12.5,
+        'durationMinutes': 15.0,
+        'pickupLatitude': 42.7,
+        'pickupLongitude': 23.3,
+        'destinationLatitude': 42.6,
+        'destinationLongitude': 23.4,
+        'encodedPolyline': 'encoded-route',
+      });
+      client.close();
+    },
+  );
+
+  test('uses destination coordinates while geocoding a text pickup', () async {
+    final requestedHosts = <String>[];
+    final client = MockClient((request) async {
+      requestedHosts.add(request.url.host);
+      if (request.url.host == 'maps.googleapis.com') {
+        expect(request.url.queryParameters['address'], 'Sofia Center');
+        return http.Response(
+          jsonEncode({
+            'status': 'OK',
+            'results': [
+              {
+                'geometry': {
+                  'location': {'lat': 42.7, 'lng': 23.3},
+                },
+              },
+            ],
+          }),
+          200,
+        );
+      }
+
+      final sentBody = jsonDecode(request.body) as Map<String, dynamic>;
+      expect(sentBody['destination'], {
+        'location': {
+          'latLng': {'latitude': 42.65, 'longitude': 23.38},
+        },
+      });
+      return http.Response(jsonEncode(_routeResponse), 200);
+    });
+    final api = GoogleRouteApi(apiKey: 'test-key', client: client);
+
+    final response = await _sendRoute(
+      api,
+      destinationLatitude: 42.65,
+      destinationLongitude: 23.38,
+    );
+
+    expect(response.statusCode, 200);
+    expect(requestedHosts, ['maps.googleapis.com', 'routes.googleapis.com']);
+    client.close();
+  });
+
+  test('keeps the legacy text-address route behavior', () async {
+    final geocodedAddresses = <String>[];
+    final client = MockClient((request) async {
+      if (request.url.host == 'maps.googleapis.com') {
+        final address = request.url.queryParameters['address']!;
+        geocodedAddresses.add(address);
+        final isPickup = address == 'Sofia Center';
+        return http.Response(
+          jsonEncode({
+            'status': 'OK',
+            'results': [
+              {
+                'geometry': {
+                  'location': {
+                    'lat': isPickup ? 42.7 : 42.6,
+                    'lng': isPickup ? 23.3 : 23.4,
+                  },
+                },
+              },
+            ],
+          }),
+          200,
+        );
+      }
+
+      final sentBody = jsonDecode(request.body) as Map<String, dynamic>;
+      expect(sentBody['origin']['location']['latLng']['latitude'], 42.7);
+      expect(sentBody['destination']['location']['latLng']['latitude'], 42.6);
+      return http.Response(jsonEncode(_routeResponse), 200);
+    });
+    final api = GoogleRouteApi(apiKey: 'test-key', client: client);
+
+    final response = await _sendRoute(api);
+
+    expect(response.statusCode, 200);
+    expect(geocodedAddresses, ['Sofia Center', 'Sofia Airport']);
+    client.close();
+  });
+
+  test(
+    'rejects incomplete, nonnumeric, or out-of-range coordinate pairs',
+    () async {
+      var requestCount = 0;
+      final client = MockClient((_) async {
+        requestCount++;
+        fail('Invalid coordinate pairs must not call Google.');
+      });
+      final api = GoogleRouteApi(apiKey: 'test-key', client: client);
+      final base = {'pickup': 'Sofia Center', 'destination': 'Sofia Airport'};
+      final invalidFields = <Map<String, Object?>>[
+        {'destinationLatitude': 42.65},
+        {'destinationLongitude': 23.38},
+        {'destinationLatitude': '42.65', 'destinationLongitude': 23.38},
+        {'destinationLatitude': 90.1, 'destinationLongitude': 23.38},
+        {'destinationLatitude': 42.65, 'destinationLongitude': 180.1},
+        {'pickupLatitude': 42.7},
+        {'pickupLatitude': 42.7, 'pickupLongitude': -180.1},
+      ];
+
+      for (final fields in invalidFields) {
+        final response = await api.handle(
+          Request(
+            'POST',
+            Uri.parse('http://localhost/route'),
+            body: jsonEncode({...base, ...fields}),
+          ),
+        );
+        expect(response.statusCode, 400, reason: '$fields');
+        expect(await _responseJson(response), {
+          'error': 'Coordinates must be supplied as a valid WGS84 pair.',
+        });
+      }
+      expect(requestCount, 0);
       client.close();
     },
   );
