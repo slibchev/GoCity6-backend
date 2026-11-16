@@ -13,6 +13,11 @@ import 'package:gocity6_backend/ride/ride_request.dart';
 
 void main() {
   final password = Platform.environment['CITY6_TEST_DB_PASSWORD'];
+  final configuredPort = int.tryParse(
+    Platform.environment['CITY6_TEST_DB_PORT'] ?? '',
+  );
+  final configuredUser =
+      Platform.environment['CITY6_TEST_DB_USER'] ?? 'city6_test_runner';
   final fixtureSuffix = const Uuid().v4();
   final passengerOneId = const Uuid().v4();
   final passengerTwoId = const Uuid().v4();
@@ -25,15 +30,17 @@ void main() {
 
   Future<Connection> openDatabase() {
     final dbPassword = password;
-    if (dbPassword == null || dbPassword.isEmpty) {
-      throw StateError('CITY6_TEST_DB_PASSWORD is required.');
+    if (dbPassword == null || dbPassword.isEmpty || configuredPort != 5433) {
+      throw StateError(
+        'CITY6_TEST_DB_PASSWORD and CITY6_TEST_DB_PORT=5433 are required.',
+      );
     }
     return Connection.open(
       Endpoint(
-        host: 'localhost',
-        port: 5432,
+        host: '127.0.0.1',
+        port: configuredPort!,
         database: 'city6_test',
-        username: 'city6_app',
+        username: configuredUser,
         password: dbPassword,
       ),
       settings: const ConnectionSettings(sslMode: SslMode.disable),
@@ -42,7 +49,7 @@ void main() {
 
   setUpAll(() async {
     final dbPassword = password;
-    if (dbPassword == null || dbPassword.isEmpty) {
+    if (dbPassword == null || dbPassword.isEmpty || configuredPort != 5433) {
       return;
     }
     database = await openDatabase();
@@ -51,10 +58,10 @@ void main() {
       'host(inet_server_addr()), inet_server_port()',
     );
     expect(identity.single[0], 'city6_test');
-    expect(identity.single[1], 'city6_app');
+    expect(identity.single[1], configuredUser);
     expect(identity.single[2], 'public');
     expect(['127.0.0.1', '::1'], contains(identity.single[3]));
-    expect(identity.single[4], 5432);
+    expect(identity.single[4], 5433);
 
     final schema = await database!.execute(
       "SELECT to_regclass('public.passengers'), "
@@ -221,8 +228,8 @@ void main() {
       ).findById(rideOneId);
       expect(rideAfterReconnect?.passengerId, passengerOneId);
     },
-    skip: password == null || password.isEmpty
-        ? 'CITY6_TEST_DB_PASSWORD is required for city6_test.'
+    skip: password == null || password.isEmpty || configuredPort != 5433
+        ? 'CITY6_TEST_DB credentials and port 5433 are required.'
         : false,
   );
 }

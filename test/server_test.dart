@@ -90,6 +90,18 @@ void main() {
     expect(response.body, 'GoCity6 backend is running');
   });
 
+  test('phone SMS authentication is unavailable without configured PostgreSQL provider', () async {
+    final response = await post(
+      Uri.parse('$host/passenger/phone-verifications'),
+      headers: {'Content-Type': 'application/json'},
+      body: jsonEncode({'phoneNumber': '+359888123456'}),
+    );
+    expect(response.statusCode, 503);
+    expect(jsonDecode(response.body), {
+      'error': 'Phone verification is unavailable.',
+    });
+  });
+
   test('Route requires pickup and destination', () async {
     final response = await post(
       Uri.parse('$host/route'),

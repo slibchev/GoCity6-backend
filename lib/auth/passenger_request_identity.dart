@@ -50,6 +50,7 @@ Future<PassengerRequestIdentity> resolvePassengerRequestIdentity({
 
   final passenger = await authenticationService.resolveActiveSession(
     passengerId: payload.passengerId,
+    authMethod: payload.authMethod,
   );
   if (passenger == null) {
     return const PassengerRequestIdentity.invalid();

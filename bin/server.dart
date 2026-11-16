@@ -77,6 +77,9 @@ import 'package:gocity6_backend/auth/passenger_ride_access_policy.dart';
 import 'package:gocity6_backend/auth/passenger_token_service.dart';
 import 'package:gocity6_backend/auth/postgres_passenger_auth_repository.dart';
 import 'package:gocity6_backend/auth/postgres_passenger_phone_policy_repository.dart';
+import 'package:gocity6_backend/auth/passenger_phone_sms_auth_service.dart';
+import 'package:gocity6_backend/auth/passenger_sms_verification_provider.dart';
+import 'package:gocity6_backend/auth/postgres_passenger_sms_auth_repository.dart';
 import 'package:gocity6_backend/dispatch/driver_state_service.dart';
 import 'package:gocity6_backend/dispatch/driver_work_state_repository.dart';
 import 'package:gocity6_backend/dispatch/postgres_driver_work_state_repository.dart';
@@ -442,6 +445,7 @@ void main(List<String> args) async {
   DriverTokenService? driverTokenService;
   PassengerAuthenticationService? passengerAuthenticationService;
   PassengerTokenService? passengerTokenService;
+  PassengerPhoneSmsAuthService? passengerPhoneSmsAuthService;
   DriverAssignedVehicleRepository? driverAssignedVehicleRepository;
   DriverShiftStartService? driverShiftStartService;
   DriverShiftEndService? driverShiftEndService;
@@ -491,15 +495,24 @@ void main(List<String> args) async {
       );
     }
 
+    final configuredDatabasePort = int.tryParse(
+      Platform.environment['CITY6_DB_PORT'] ?? '5432',
+    );
+    if (configuredDatabasePort == null ||
+        configuredDatabasePort < 1 ||
+        configuredDatabasePort > 65535) {
+      throw StateError('CITY6_DB_PORT must be a valid TCP port.');
+    }
+    final databaseName = Platform.environment['CITY6_DB_NAME'] ?? 'city6';
     databasePool = Pool.withEndpoints([
       Endpoint(
         host: 'localhost',
 
-        port: 5432,
+        port: configuredDatabasePort,
 
-        database: Platform.environment['CITY6_DB_NAME'] ?? 'city6',
+        database: databaseName,
 
-        username: 'city6_app',
+        username: Platform.environment['CITY6_DB_USER'] ?? 'city6_app',
 
         password: databasePassword,
       ),
@@ -598,6 +611,47 @@ void main(List<String> args) async {
     passengerTokenService = PassengerTokenService(
       secret: derivePassengerTokenSecret(driverJwtSecret),
     );
+
+    final smsRateLimitSecret =
+        Platform.environment['CITY6_PHONE_RATE_LIMIT_SECRET'];
+    final smsMockSecret = Platform.environment['CITY6_TEST_SMS_MOCK_SECRET'];
+    final smsProviderMode = Platform.environment['CITY6_SMS_PROVIDER'];
+    SmsVerificationProvider? smsProvider;
+    if (smsProviderMode == 'mock' &&
+        databaseName == 'city6_test' &&
+        configuredDatabasePort == 5433 &&
+        smsRateLimitSecret != null &&
+        smsRateLimitSecret.length >= 32 &&
+        smsMockSecret != null &&
+        smsMockSecret.length >= 32) {
+      // The test adapter is restricted to the isolated test database and port.
+      smsProvider = MockVerifyProvider(mockSecret: smsMockSecret);
+    } else if (smsProviderMode == null || smsProviderMode == 'twilio') {
+      final apiKeySid = Platform.environment['TWILIO_API_KEY_SID'];
+      final apiKeySecret = Platform.environment['TWILIO_API_KEY_SECRET'];
+      final serviceSid = Platform.environment['TWILIO_VERIFY_SERVICE_SID'];
+      if (apiKeySid != null &&
+          apiKeySecret != null &&
+          serviceSid != null &&
+          smsRateLimitSecret != null &&
+          smsRateLimitSecret.length >= 32) {
+        smsProvider = TwilioVerifyProvider(
+          apiKeySid: apiKeySid,
+          apiKeySecret: apiKeySecret,
+          verifyServiceSid: serviceSid,
+        );
+      }
+    }
+    if (smsProvider != null && smsRateLimitSecret != null) {
+      passengerPhoneSmsAuthService = PassengerPhoneSmsAuthService(
+        repository: PostgresPassengerSmsAuthRepository(
+          database: databasePool,
+          rateLimitSecret: smsRateLimitSecret,
+        ),
+        provider: smsProvider,
+        rateLimitSecret: smsRateLimitSecret,
+      );
+    }
 
     print('Ride storage: PostgreSQL');
   } else if (rideStorage == 'memory') {
@@ -1174,7 +1228,11 @@ void main(List<String> args) async {
       return Response.ok(
         jsonEncode({
           'authenticated': true,
-          'passenger': {'id': passenger.id, 'username': passenger.username},
+          'passenger': {
+            'id': passenger.id,
+            'username': passenger.username,
+            if (passenger.authMethod == 'phone') 'authMethod': 'phone',
+          },
         }),
         headers: {'Content-Type': 'application/json'},
       );
@@ -1183,6 +1241,163 @@ void main(List<String> args) async {
         body: jsonEncode({'error': 'Passenger session could not be checked.'}),
         headers: {'Content-Type': 'application/json'},
       );
+    }
+  });
+
+  String smsClientAddress(Request request) {
+    final connectionInfo = request.context['shelf.io.connection_info'];
+    if (connectionInfo is HttpConnectionInfo) {
+      return connectionInfo.remoteAddress.address;
+    }
+    // Never trust caller-supplied forwarded headers as the rate-limit identity.
+    return 'unknown';
+  }
+
+  Response smsUnavailableResponse() => Response(
+    503,
+    body: jsonEncode({'error': 'Phone verification is unavailable.'}),
+    headers: {'Content-Type': 'application/json'},
+  );
+
+  Response smsErrorResponse(PassengerPhoneSmsException error) {
+    final (status, code) = switch (error.error) {
+      PassengerPhoneSmsError.invalidPhone => (400, 'invalid_phone'),
+      PassengerPhoneSmsError.rateLimited => (429, 'rate_limited'),
+      PassengerPhoneSmsError.providerUnavailable => (503, 'sms_unavailable'),
+      PassengerPhoneSmsError.challengeNotFound => (
+        401,
+        'invalid_code_or_expired',
+      ),
+      PassengerPhoneSmsError.invalidCode => (401, 'invalid_code_or_expired'),
+      PassengerPhoneSmsError.verificationUnavailable => (
+        503,
+        'verification_unavailable',
+      ),
+    };
+    return Response(
+      status,
+      body: jsonEncode({'error': code}),
+      headers: {'Content-Type': 'application/json'},
+    );
+  }
+
+  router.post('/passenger/phone-verifications', (Request request) async {
+    final service = passengerPhoneSmsAuthService;
+    if (service == null) return smsUnavailableResponse();
+    try {
+      final decoded = jsonDecode(await request.readAsString());
+      if (decoded is! Map<String, dynamic> ||
+          decoded['phoneNumber'] is! String) {
+        return Response(
+          400,
+          body: jsonEncode({'error': 'phoneNumber is required.'}),
+          headers: {'Content-Type': 'application/json'},
+        );
+      }
+      final result = await service.requestCode(
+        phoneNumber: decoded['phoneNumber'] as String,
+        ipAddress: smsClientAddress(request),
+      );
+      return Response(
+        202,
+        body: jsonEncode(result.toJson()),
+        headers: {
+          'Content-Type': 'application/json',
+          'Cache-Control': 'no-store',
+        },
+      );
+    } on PassengerPhoneSmsException catch (error) {
+      return smsErrorResponse(error);
+    } on FormatException {
+      return Response(
+        400,
+        body: jsonEncode({'error': 'Invalid JSON body.'}),
+        headers: {'Content-Type': 'application/json'},
+      );
+    } catch (_) {
+      return smsUnavailableResponse();
+    }
+  });
+
+  router.post('/passenger/phone-verifications/<challengeId>/resend', (
+    Request request,
+    String challengeId,
+  ) async {
+    final service = passengerPhoneSmsAuthService;
+    if (service == null) return smsUnavailableResponse();
+    try {
+      final result = await service.resendCode(
+        challengeId: challengeId,
+        ipAddress: smsClientAddress(request),
+      );
+      return Response(
+        202,
+        body: jsonEncode(result.toJson()),
+        headers: {
+          'Content-Type': 'application/json',
+          'Cache-Control': 'no-store',
+        },
+      );
+    } on PassengerPhoneSmsException catch (error) {
+      return smsErrorResponse(error);
+    } catch (_) {
+      return smsUnavailableResponse();
+    }
+  });
+
+  router.post('/passenger/phone-verifications/<challengeId>/verify', (
+    Request request,
+    String challengeId,
+  ) async {
+    final service = passengerPhoneSmsAuthService;
+    final tokenService = passengerTokenService;
+    if (service == null || tokenService == null) {
+      return smsUnavailableResponse();
+    }
+    try {
+      final decoded = jsonDecode(await request.readAsString());
+      if (decoded is! Map<String, dynamic> || decoded['code'] is! String) {
+        return Response(
+          400,
+          body: jsonEncode({'error': 'code is required.'}),
+          headers: {'Content-Type': 'application/json'},
+        );
+      }
+      final identity = await service.verifyCode(
+        challengeId: challengeId,
+        code: decoded['code'] as String,
+        ipAddress: smsClientAddress(request),
+      );
+      return Response.ok(
+        jsonEncode({
+          'token': tokenService.createToken(
+            passengerId: identity.passengerId,
+            username: identity.username,
+            authMethod: 'phone',
+          ),
+          'tokenType': 'Bearer',
+          'expiresInSeconds': tokenService.tokenLifetime.inSeconds,
+          'passenger': {
+            'id': identity.passengerId,
+            'username': identity.username,
+            'authMethod': 'phone',
+          },
+        }),
+        headers: {
+          'Content-Type': 'application/json',
+          'Cache-Control': 'no-store',
+        },
+      );
+    } on PassengerPhoneSmsException catch (error) {
+      return smsErrorResponse(error);
+    } on FormatException {
+      return Response(
+        400,
+        body: jsonEncode({'error': 'Invalid JSON body.'}),
+        headers: {'Content-Type': 'application/json'},
+      );
+    } catch (_) {
+      return smsUnavailableResponse();
     }
   });
 

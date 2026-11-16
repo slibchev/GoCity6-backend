@@ -25,10 +25,12 @@ class PassengerTokenPayload {
   const PassengerTokenPayload({
     required this.passengerId,
     required this.username,
+    required this.authMethod,
   });
 
   final String passengerId;
-  final String username;
+  final String? username;
+  final String authMethod;
 }
 
 class PassengerTokenService {
@@ -40,9 +42,19 @@ class PassengerTokenService {
   final SecretKey _secretKey;
   final Duration tokenLifetime;
 
-  String createToken({required String passengerId, required String username}) {
+  String createToken({
+    required String passengerId,
+    required String? username,
+    String? authMethod,
+  }) {
+    final method = authMethod ?? (username == null ? 'phone' : 'password');
     final jwt = JWT(
-      {'passengerId': passengerId, 'username': username, 'role': 'passenger'},
+      {
+        'passengerId': passengerId,
+        'username': username,
+        'authMethod': method,
+        'role': 'passenger',
+      },
       subject: passengerId,
       issuer: 'city6-backend-passenger',
     );
@@ -64,17 +76,24 @@ class PassengerTokenService {
 
       final passengerId = payload['passengerId'];
       final username = payload['username'];
+      final authMethod = payload['authMethod'];
       if (passengerId is! String ||
           passengerId.isEmpty ||
-          username is! String ||
-          username.isEmpty ||
+          (username != null && (username is! String || username.isEmpty)) ||
+          (authMethod != null &&
+              authMethod != 'phone' &&
+              authMethod != 'password') ||
+          (username == null && authMethod != 'phone') ||
           payload['role'] != 'passenger') {
         return null;
       }
 
       return PassengerTokenPayload(
         passengerId: passengerId,
-        username: username,
+        username: username as String?,
+        authMethod: authMethod is String
+            ? authMethod
+            : (username == null ? 'phone' : 'password'),
       );
     } on JWTException {
       return null;

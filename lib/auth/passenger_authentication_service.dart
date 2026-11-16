@@ -13,8 +13,8 @@ class PassengerAuthRecord {
   });
 
   final String id;
-  final String username;
-  final String passwordHash;
+  final String? username;
+  final String? passwordHash;
   final String status;
   final String? phoneE164;
   final DateTime? phoneVerifiedAt;
@@ -28,10 +28,15 @@ abstract interface class PassengerAuthRepository {
 }
 
 class AuthenticatedPassenger {
-  const AuthenticatedPassenger({required this.id, required this.username});
+  const AuthenticatedPassenger({
+    required this.id,
+    required this.username,
+    required this.authMethod,
+  });
 
   final String id;
-  final String username;
+  final String? username;
+  final String authMethod;
 }
 
 class PassengerAuthenticationService {
@@ -53,12 +58,15 @@ class PassengerAuthenticationService {
     }
 
     final passenger = await repository.findByUsername(normalizedUsername);
-    if (passenger == null || !passenger.isActive) {
+    if (passenger == null ||
+        !passenger.isActive ||
+        passenger.username == null ||
+        passenger.passwordHash == null) {
       return null;
     }
 
     try {
-      if (!BCrypt.checkpw(password, passenger.passwordHash)) {
+      if (!BCrypt.checkpw(password, passenger.passwordHash!)) {
         return null;
       }
     } catch (_) {
@@ -72,6 +80,7 @@ class PassengerAuthenticationService {
     return AuthenticatedPassenger(
       id: passenger.id,
       username: passenger.username,
+      authMethod: 'password',
     );
   }
 
@@ -79,9 +88,14 @@ class PassengerAuthenticationService {
   /// request so disabled accounts lose access without waiting for token expiry.
   Future<AuthenticatedPassenger?> resolveActiveSession({
     required String passengerId,
+    String? authMethod,
   }) async {
     final passenger = await repository.findById(passengerId);
     if (passenger == null || !passenger.isActive) {
+      return null;
+    }
+    if (authMethod == 'phone' &&
+        (passenger.phoneE164 == null || passenger.phoneVerifiedAt == null)) {
       return null;
     }
     if (await _hasApplicablePhoneRestriction(passenger)) {
@@ -91,6 +105,8 @@ class PassengerAuthenticationService {
     return AuthenticatedPassenger(
       id: passenger.id,
       username: passenger.username,
+      authMethod:
+          authMethod ?? (passenger.username == null ? 'phone' : 'password'),
     );
   }
 

@@ -44,8 +44,8 @@ class PostgresPassengerAuthRepository implements PassengerAuthRepository {
       final row = result.first.toColumnMap();
       return PassengerAuthRecord(
         id: row['id'] as String,
-        username: row['username'] as String,
-        passwordHash: row['password_hash'] as String,
+        username: row['username'] as String?,
+        passwordHash: row['password_hash'] as String?,
         status: row['status'] as String,
         phoneE164: row['phone_e164'] as String?,
         phoneVerifiedAt: (row['phone_verified_at'] as DateTime?)?.toUtc(),

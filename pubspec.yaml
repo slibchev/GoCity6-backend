@@ -10,6 +10,7 @@ dependencies:
   bcrypt: ^1.2.0
   crypto: ^3.0.7
   dart_jsonwebtoken: ^3.4.1
+  dlibphonenumber: ^1.1.76
   http: ^1.6.0
   postgres: ^3.5.17
   shelf: ^1.4.2

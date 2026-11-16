@@ -11,7 +11,8 @@ class _PassengerRepository implements PassengerAuthRepository {
     : _byId = {for (final passenger in passengers) passenger.id: passenger},
       _byUsername = {
         for (final passenger in passengers)
-          passenger.username.toLowerCase(): passenger,
+          if (passenger.username != null)
+            passenger.username!.toLowerCase(): passenger,
       };
 
   final Map<String, PassengerAuthRecord> _byId;
@@ -62,6 +63,14 @@ void main() {
       username: 'disabled',
       passwordHash: passwordHash,
       status: 'disabled',
+    ),
+    PassengerAuthRecord(
+      id: 'phone-only-passenger',
+      username: null,
+      passwordHash: null,
+      status: 'active',
+      phoneE164: '+359888123456',
+      phoneVerifiedAt: DateTime.utc(2026, 11, 1),
     ),
   ]);
 
@@ -119,13 +128,24 @@ void main() {
       'passenger-01',
     );
     expect(driverService.verifyToken(passengerToken), isNull);
+
+    final phoneToken = passengerService.createToken(
+      passengerId: 'phone-only-passenger',
+      username: null,
+    );
+    expect(passengerService.verifyToken(phoneToken)?.username, isNull);
+    expect(passengerService.verifyToken(phoneToken)?.authMethod, 'phone');
+    expect(driverService.verifyToken(phoneToken), isNull);
     expect(passengerService.verifyToken(driverToken), isNull);
   });
 
   test(
     'session resolution reloads current account status from repository',
     () async {
-      final service = PassengerAuthenticationService(repository: repository);
+      final service = PassengerAuthenticationService(
+        repository: repository,
+        phoneRestrictionChecker: _PhoneRestrictionChecker(),
+      );
       final active = await service.resolveActiveSession(
         passengerId: 'passenger-02',
       );
@@ -135,6 +155,29 @@ void main() {
 
       expect(active?.id, 'passenger-02');
       expect(disabled, isNull);
+    },
+  );
+
+  test(
+    'phone-only profiles restore sessions but cannot use legacy password login',
+    () async {
+      final service = PassengerAuthenticationService(
+        repository: repository,
+        phoneRestrictionChecker: _PhoneRestrictionChecker(),
+      );
+      expect(
+        await service.authenticate(
+          username: 'phone-only-passenger',
+          password: 'anything',
+        ),
+        isNull,
+      );
+      final session = await service.resolveActiveSession(
+        passengerId: 'phone-only-passenger',
+      );
+      expect(session?.id, 'phone-only-passenger');
+      expect(session?.username, isNull);
+      expect(session?.authMethod, 'phone');
     },
   );
 
@@ -235,6 +278,38 @@ void main() {
 
       expect(anonymous.state, PassengerIdentityState.anonymous);
       expect(invalid.state, PassengerIdentityState.invalid);
+    },
+  );
+
+  test(
+    'phone JWT session is revoked when verified phone is unlinked',
+    () async {
+      final tokenService = PassengerTokenService(secret: passengerSecret);
+      final token = tokenService.createToken(
+        passengerId: 'legacy-test-passenger',
+        username: 'legacy-test',
+        authMethod: 'phone',
+      );
+      final service = PassengerAuthenticationService(
+        repository: _PassengerRepository([
+          PassengerAuthRecord(
+            id: 'legacy-test-passenger',
+            username: 'legacy-test',
+            passwordHash: passwordHash,
+            status: 'active',
+            phoneE164: '+359888123456',
+            phoneVerifiedAt: null,
+          ),
+        ]),
+        phoneRestrictionChecker: _PhoneRestrictionChecker(),
+      );
+
+      final resolved = await resolvePassengerRequestIdentity(
+        authorizationHeader: 'Bearer $token',
+        authenticationService: service,
+        tokenService: tokenService,
+      );
+      expect(resolved.state, PassengerIdentityState.invalid);
     },
   );
 }

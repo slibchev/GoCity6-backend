@@ -1,7 +1,10 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math';
 
 import 'package:bcrypt/bcrypt.dart';
+import 'package:crypto/crypto.dart';
+import 'package:gocity6_backend/auth/passenger_sms_verification_provider.dart';
 import 'package:http/http.dart' as http;
 import 'package:postgres/postgres.dart';
 import 'package:test/test.dart';
@@ -16,6 +19,24 @@ void main() {
   const port = '8082';
   const host = 'http://127.0.0.1:$port';
   const jwtSecret = 'city6-http-integration-test-only-secret';
+  final configuredDbPort = int.tryParse(
+    Platform.environment['CITY6_TEST_DB_PORT'] ?? '',
+  );
+  final configuredDbPassword = Platform.environment['CITY6_TEST_DB_PASSWORD'];
+  if (configuredDbPort != 5433 ||
+      configuredDbPassword == null ||
+      configuredDbPassword.isEmpty) {
+    test(
+      'authenticated HTTP integration tests require isolated PostgreSQL port 5433',
+      () {},
+      skip: 'Set CITY6_TEST_DB_PORT=5433 and test-only credentials.',
+    );
+    return;
+  }
+  final configuredDbUser =
+      Platform.environment['CITY6_TEST_DB_USER'] ?? 'city6_test_runner';
+  final smsRateSecret = '${const Uuid().v4()}${const Uuid().v4()}';
+  final smsMockSecret = '${const Uuid().v4()}${const Uuid().v4()}';
 
   late Connection db;
   late String testDbPassword;
@@ -42,8 +63,13 @@ void main() {
         'GOOGLE_MAPS_API_KEY': 'test-api-key',
         'CITY6_RIDE_STORAGE': 'postgres',
         'CITY6_DB_NAME': 'city6_test',
+        'CITY6_DB_PORT': '5433',
+        'CITY6_DB_USER': configuredDbUser,
         'CITY6_DB_PASSWORD': testDbPassword,
         'CITY6_DRIVER_JWT_SECRET': jwtSecret,
+        'CITY6_SMS_PROVIDER': 'mock',
+        'CITY6_PHONE_RATE_LIMIT_SECRET': smsRateSecret,
+        'CITY6_TEST_SMS_MOCK_SECRET': smsMockSecret,
       },
     );
     serverProcess = process;
@@ -64,27 +90,29 @@ void main() {
   }
 
   setUpAll(() async {
-    final password = Platform.environment['CITY6_TEST_DB_PASSWORD'];
-
-    if (password == null || password.isEmpty) {
-      fail('CITY6_TEST_DB_PASSWORD is required.');
-    }
-    testDbPassword = password;
+    testDbPassword = configuredDbPassword;
 
     db = await Connection.open(
       Endpoint(
-        host: 'localhost',
-        port: 5432,
+        host: '127.0.0.1',
+        port: 5433,
         database: 'city6_test',
-        username: 'city6_app',
-        password: password,
+        username: configuredDbUser,
+        password: testDbPassword,
       ),
       settings: const ConnectionSettings(sslMode: SslMode.disable),
     );
 
-    final result = await db.execute('SELECT current_database()');
+    final result = await db.execute(
+      'SELECT current_database(), current_user, current_schema(), '
+      'host(inet_server_addr()), inet_server_port()',
+    );
 
     expect(result.single[0], 'city6_test');
+    expect(result.single[1], configuredDbUser);
+    expect(result.single[2], 'public');
+    expect(['127.0.0.1', '::1'], contains(result.single[3]));
+    expect(result.single[4], 5433);
 
     final now = DateTime.now().toUtc();
 
@@ -177,6 +205,17 @@ void main() {
         process.kill();
         await process.exitCode;
       }
+
+      await db.execute(
+        Sql.named('''
+          DELETE FROM driver_offer_action_outbox
+          WHERE ride_id IN (@rideOne, @rideTwo)
+        '''),
+        parameters: {
+          'rideOne': passengerRideOneId,
+          'rideTwo': passengerRideTwoId,
+        },
+      );
 
       await db.execute(
         Sql.named('DELETE FROM rides WHERE id IN (@rideOne, @rideTwo)'),
@@ -310,6 +349,15 @@ void main() {
 
       expect(conflict.statusCode, 409, reason: conflict.body);
     } finally {
+      await db.execute(
+        Sql.named('''
+          DELETE FROM driver_offer_action_outbox
+          WHERE ride_id IN (
+            SELECT id FROM rides WHERE client_request_id = @clientId
+          )
+        '''),
+        parameters: {'clientId': clientId},
+      );
       await db.execute(
         Sql.named('''
           DELETE FROM rides
@@ -784,6 +832,174 @@ void main() {
     );
   });
 
+  test(
+    'phone-only SMS API creates and restores one stable Passenger identity',
+    () async {
+      var phone = '';
+      final random = Random.secure();
+      for (var attempt = 0; attempt < 20; attempt++) {
+        final digits = List<int>.generate(6, (_) => random.nextInt(10)).join();
+        final candidate = '+359888$digits';
+        final exists = await db.execute(
+          Sql.named('''
+            SELECT EXISTS (
+              SELECT 1 FROM passengers WHERE phone_e164 = @phone
+              UNION ALL
+              SELECT 1 FROM passenger_sms_verification_challenges
+              WHERE phone_e164 = @phone
+                AND status IN ('sending', 'pending', 'checking', 'send_unknown')
+              UNION ALL
+              SELECT 1 FROM passenger_phone_restrictions
+              WHERE phone_e164 = @phone AND lifted_at IS NULL
+                AND (expires_at IS NULL OR expires_at > clock_timestamp())
+            )
+          '''),
+          parameters: {'phone': candidate},
+        );
+        if (exists.single[0] == false) {
+          phone = candidate;
+          break;
+        }
+      }
+      expect(phone, isNotEmpty, reason: 'Could not allocate a test phone.');
+      final phoneHash = Hmac(
+        sha256,
+        utf8.encode(smsRateSecret),
+      ).convert(utf8.encode('phone:$phone')).toString();
+      final ipHash = Hmac(
+        sha256,
+        utf8.encode(smsRateSecret),
+      ).convert(utf8.encode('ip:127.0.0.1')).toString();
+      final globalHash = Hmac(
+        sha256,
+        utf8.encode(smsRateSecret),
+      ).convert(utf8.encode('global:sms')).toString();
+      final challengeIds = <String>[];
+      String? passengerId;
+      addTearDown(() async {
+        final auditParams = <String, Object?>{
+          'phoneHash': phoneHash,
+          'passengerId': passengerId,
+        };
+        final passengerParams = <String, Object?>{
+          'phone': phone,
+          'passengerId': passengerId,
+        };
+        final challengeParams = <String, Object?>{'phone': phone};
+        final idSlots = <String>[];
+        for (var i = 0; i < challengeIds.length; i++) {
+          final key = 'challenge_$i';
+          challengeParams[key] = challengeIds[i];
+          auditParams[key] = challengeIds[i];
+          idSlots.add('@$key::uuid');
+        }
+        final challengePredicate = challengeIds.isEmpty
+            ? 'FALSE'
+            : 'challenge_id IN (${idSlots.join(',')})';
+        await db.runTx((tx) async {
+          await tx.execute(
+            Sql.named('''
+              DELETE FROM passenger_phone_verification_audit
+              WHERE phone_hash = @phoneHash
+                OR passenger_id = @passengerId
+                OR $challengePredicate
+            '''),
+            parameters: auditParams,
+          );
+          await tx.execute(
+            Sql.named('''
+              DELETE FROM passengers
+              WHERE phone_e164 = @phone OR id = @passengerId
+            '''),
+            parameters: passengerParams,
+          );
+          await tx.execute(
+            Sql.named('''
+              DELETE FROM passenger_sms_verification_challenges
+              WHERE phone_e164 = @phone OR $challengePredicate
+            '''),
+            parameters: challengeParams,
+          );
+        });
+        await db.execute(
+          Sql.named('''
+            DELETE FROM passenger_sms_rate_limit_buckets
+            WHERE subject_hash IN (@phoneHash, @ipHash, @globalHash)
+          '''),
+          parameters: {
+            'phoneHash': phoneHash,
+            'ipHash': ipHash,
+            'globalHash': globalHash,
+          },
+        );
+      });
+      final mock = MockVerifyProvider(mockSecret: smsMockSecret);
+      final firstStart = await http.post(
+        Uri.parse('$host/passenger/phone-verifications'),
+        headers: {'Content-Type': 'application/json'},
+        body: jsonEncode({'phoneNumber': phone}),
+      );
+      expect(firstStart.statusCode, 202, reason: firstStart.body);
+      final firstChallenge =
+          (jsonDecode(firstStart.body) as Map<String, dynamic>)['challengeId']
+              as String;
+      challengeIds.add(firstChallenge);
+      final firstVerify = await http.post(
+        Uri.parse('$host/passenger/phone-verifications/$firstChallenge/verify'),
+        headers: {'Content-Type': 'application/json'},
+        body: jsonEncode({'code': mock.codeForTesting(phone, firstChallenge)}),
+      );
+      expect(firstVerify.statusCode, 200, reason: firstVerify.body);
+      final firstBody = jsonDecode(firstVerify.body) as Map<String, dynamic>;
+      final passenger = firstBody['passenger'] as Map<String, dynamic>;
+      passengerId = passenger['id'] as String;
+      expect(passenger['username'], isNull);
+      expect(passenger['authMethod'], 'phone');
+
+      final session = await http.get(
+        Uri.parse('$host/passenger/session'),
+        headers: {'Authorization': 'Bearer ${firstBody['token']}'},
+      );
+      expect(session.statusCode, 200, reason: session.body);
+      final sessionBody = jsonDecode(session.body) as Map<String, dynamic>;
+      expect(sessionBody['passenger'], {
+        'id': passengerId,
+        'username': null,
+        'authMethod': 'phone',
+      });
+
+      final secondStart = await http.post(
+        Uri.parse('$host/passenger/phone-verifications'),
+        headers: {'Content-Type': 'application/json'},
+        body: jsonEncode({'phoneNumber': phone}),
+      );
+      expect(secondStart.statusCode, 202, reason: secondStart.body);
+      final secondChallenge =
+          (jsonDecode(secondStart.body) as Map<String, dynamic>)['challengeId']
+              as String;
+      challengeIds.add(secondChallenge);
+      final secondVerify = await http.post(
+        Uri.parse(
+          '$host/passenger/phone-verifications/$secondChallenge/verify',
+        ),
+        headers: {'Content-Type': 'application/json'},
+        body: jsonEncode({'code': mock.codeForTesting(phone, secondChallenge)}),
+      );
+      expect(secondVerify.statusCode, 200, reason: secondVerify.body);
+      final returnedPassenger =
+          (jsonDecode(secondVerify.body) as Map<String, dynamic>)['passenger']
+              as Map<String, dynamic>;
+      expect(returnedPassenger['id'], passengerId);
+
+      final replay = await http.post(
+        Uri.parse('$host/passenger/phone-verifications/$firstChallenge/verify'),
+        headers: {'Content-Type': 'application/json'},
+        body: jsonEncode({'code': mock.codeForTesting(phone, firstChallenge)}),
+      );
+      expect(replay.statusCode, 401);
+    },
+  );
+
   test('Passenger cannot read or cancel another Passenger ride', () async {
     final login = await http.post(
       Uri.parse('$host/passenger/login'),
@@ -814,17 +1030,44 @@ void main() {
     );
     expect(anonymousRide.statusCode, 401);
 
-    final foreignCancellation = await http.post(
-      Uri.parse('$host/rides/$passengerRideTwoId/cancel'),
-      headers: headers,
-    );
-    expect(foreignCancellation.statusCode, 404);
+    await db.runTx((tx) async {
+      // Startup recovery or the periodic waiting-board scan may legitimately
+      // transition this fixture before the foreign cancellation is attempted.
+      // Lock the row while comparing state so a concurrent scan cannot be
+      // mistaken for a side effect of the unauthorized request.
+      final stateBefore = await tx.execute(
+        Sql.named('''
+          SELECT status, passenger_id::text
+          FROM rides
+          WHERE id = @rideId
+          FOR UPDATE
+        '''),
+        parameters: {'rideId': passengerRideTwoId},
+      );
+      expect(stateBefore, hasLength(1));
+      final beforeStatus = stateBefore.single[0] as String;
+      final beforeOwner = stateBefore.single[1] as String;
+      expect(beforeStatus, anyOf('pending', 'waitingForVehicle'));
+      expect(beforeOwner, passengerTwoId);
 
-    final foreignRideState = await db.execute(
-      Sql.named('SELECT status FROM rides WHERE id = @rideId'),
-      parameters: {'rideId': passengerRideTwoId},
-    );
-    expect(foreignRideState.single[0], 'pending');
+      final foreignCancellation = await http.post(
+        Uri.parse('$host/rides/$passengerRideTwoId/cancel'),
+        headers: headers,
+      );
+      expect(foreignCancellation.statusCode, 404);
+
+      final stateAfter = await tx.execute(
+        Sql.named('''
+          SELECT status, passenger_id::text
+          FROM rides
+          WHERE id = @rideId
+        '''),
+        parameters: {'rideId': passengerRideTwoId},
+      );
+      expect(stateAfter, hasLength(1));
+      expect(stateAfter.single[0], beforeStatus);
+      expect(stateAfter.single[1], beforeOwner);
+    });
   });
 
   test(
