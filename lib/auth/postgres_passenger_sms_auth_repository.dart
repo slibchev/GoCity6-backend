@@ -10,11 +10,14 @@ class PostgresPassengerSmsAuthRepository implements PassengerSmsAuthRepository {
   PostgresPassengerSmsAuthRepository({
     required this.database,
     required this.rateLimitSecret,
-  }) : _uuid = const Uuid();
+    DateTime Function()? clock,
+  }) : _uuid = const Uuid(),
+       _clock = clock ?? DateTime.now;
 
   final SessionExecutor database;
   final String rateLimitSecret;
   final Uuid _uuid;
+  final DateTime Function() _clock;
 
   @override
   Future<SmsChallengePreparation> prepareChallenge({
@@ -439,6 +442,7 @@ class PostgresPassengerSmsAuthRepository implements PassengerSmsAuthRepository {
       );
     }
     await _lockPhone(tx, phone);
+    final inactivityNow = _clock().toUtc();
     final rows = await tx.execute(
       Sql.named('''
             SELECT * FROM passenger_sms_verification_challenges
@@ -490,7 +494,8 @@ class PostgresPassengerSmsAuthRepository implements PassengerSmsAuthRepository {
 
     final passengerRows = await tx.execute(
       Sql.named('''
-            SELECT id, username, status, phone_verified_at
+            SELECT id, username, password_hash, status, phone_e164,
+                   phone_verified_at, last_meaningful_activity_at
             FROM passengers
             WHERE phone_e164 = @phone
             FOR UPDATE
@@ -499,24 +504,33 @@ class PostgresPassengerSmsAuthRepository implements PassengerSmsAuthRepository {
     );
     String? passengerId;
     String? username;
+    var mayCreateNewPassenger = passengerRows.isEmpty;
     if (passengerRows.isNotEmpty) {
       final row = passengerRows.single.toColumnMap();
       if (row['status'] == 'active' && row['phone_verified_at'] != null) {
-        passengerId = row['id'] as String;
-        username = row['username'] as String?;
+        final lastActivity = (row['last_meaningful_activity_at'] as DateTime)
+            .toUtc();
+        if (_isInactivityDue(lastActivity, inactivityNow)) {
+          await _deactivatePassengerForInactivity(tx, row, inactivityNow);
+          mayCreateNewPassenger = true;
+        } else {
+          passengerId = row['id'] as String;
+          username = row['username'] as String?;
+        }
       }
-    } else {
+    }
+    if (passengerId == null && mayCreateNewPassenger) {
       passengerId = _uuid.v4();
       await tx.execute(
         Sql.named('''
               INSERT INTO passengers (
                 id, username, password_hash, status,
-                phone_e164, phone_verified_at
+                phone_e164, phone_verified_at, last_meaningful_activity_at
               ) VALUES (
-                @id, NULL, NULL, 'active', @phone, clock_timestamp()
+                @id, NULL, NULL, 'active', @phone, @now, @now
               )
             '''),
-        parameters: {'id': passengerId, 'phone': phone},
+        parameters: {'id': passengerId, 'phone': phone, 'now': now},
       );
     }
 
@@ -549,6 +563,85 @@ class PostgresPassengerSmsAuthRepository implements PassengerSmsAuthRepository {
       username: username,
     );
   });
+
+  Future<void> _deactivatePassengerForInactivity(
+    TxSession tx,
+    Map<String, Object?> passenger,
+    DateTime now,
+  ) async {
+    final passengerId = passenger['id'] as String;
+    final oldPhone = passenger['phone_e164'] as String;
+
+    // The caller already holds the phone advisory lock and passenger row lock.
+    // Invalidate other outstanding challenges for the old identity first.
+    await tx.execute(
+      Sql.named('''
+        UPDATE passenger_sms_verification_challenges
+        SET status = 'expired', phone_e164 = NULL, resolved_at = @now
+        WHERE phone_e164 = @phone
+          AND status IN ('sending', 'pending', 'checking', 'send_unknown')
+      '''),
+      parameters: {'phone': oldPhone, 'now': now},
+    );
+    await tx.execute(
+      Sql.named('''
+        UPDATE passenger_sessions
+        SET revoked_at = @now, revoke_reason = 'inactivity'
+        WHERE passenger_id = @id AND revoked_at IS NULL
+      '''),
+      parameters: {'id': passengerId, 'now': now},
+    );
+    final updated = await tx.execute(
+      Sql.named('''
+        UPDATE passengers
+        SET status = 'disabled',
+            deactivation_reason = 'inactivity',
+            deactivated_at = @now,
+            phone_e164 = NULL,
+            phone_verified_at = NULL,
+            updated_at = @now
+        WHERE id = @id AND status = 'active'
+          AND ((last_meaningful_activity_at AT TIME ZONE 'UTC')
+            + INTERVAL '6 months') AT TIME ZONE 'UTC' <= @now
+        RETURNING last_meaningful_activity_at
+      '''),
+      parameters: {'id': passengerId, 'now': now},
+    );
+    if (updated.isEmpty) return;
+    await tx.execute(
+      Sql.named('''
+        INSERT INTO passenger_lifecycle_events (
+          event_id, passenger_id, event_type,
+          last_meaningful_activity_at, occurred_at
+        ) VALUES (@eventId::uuid, @id, 'deactivated_inactivity', @activity, @now)
+      '''),
+      parameters: {
+        'eventId': _uuid.v4(),
+        'id': passengerId,
+        'activity': updated.single[0],
+        'now': now,
+      },
+    );
+  }
+
+  bool _isInactivityDue(DateTime lastActivity, DateTime now) {
+    final utc = lastActivity.toUtc();
+    final absoluteMonth = utc.year * 12 + utc.month - 1 + 6;
+    final year = absoluteMonth ~/ 12;
+    final month = absoluteMonth % 12 + 1;
+    final lastDay = DateTime.utc(year, month + 1, 0).day;
+    final dueAt = DateTime.utc(
+      year,
+      month,
+      utc.day > lastDay ? lastDay : utc.day,
+      utc.hour,
+      utc.minute,
+      utc.second,
+      utc.millisecond,
+      utc.microsecond,
+    );
+    return !utc.isAfter(now) && !dueAt.isAfter(now);
+  }
 
   Future<void> _lockPhone(TxSession tx, String phone) async {
     await tx.execute(

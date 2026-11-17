@@ -27,26 +27,43 @@ abstract interface class PassengerAuthRepository {
   Future<PassengerAuthRecord?> findById(String passengerId);
 }
 
+abstract interface class PassengerInactiveAccountChecker {
+  Future<bool> enforcePassengerInactivity(String passengerId);
+}
+
+abstract interface class PassengerSessionChecker {
+  Future<bool> isPassengerSessionActive({
+    required String passengerId,
+    required String sessionId,
+  });
+}
+
 class AuthenticatedPassenger {
   const AuthenticatedPassenger({
     required this.id,
     required this.username,
     required this.authMethod,
+    this.sessionId,
   });
 
   final String id;
   final String? username;
   final String authMethod;
+  final String? sessionId;
 }
 
 class PassengerAuthenticationService {
   const PassengerAuthenticationService({
     required this.repository,
     this.phoneRestrictionChecker,
+    this.inactivityChecker,
+    this.sessionChecker,
   });
 
   final PassengerAuthRepository repository;
   final PassengerPhoneRestrictionChecker? phoneRestrictionChecker;
+  final PassengerInactiveAccountChecker? inactivityChecker;
+  final PassengerSessionChecker? sessionChecker;
 
   Future<AuthenticatedPassenger?> authenticate({
     required String username,
@@ -62,6 +79,12 @@ class PassengerAuthenticationService {
         !passenger.isActive ||
         passenger.username == null ||
         passenger.passwordHash == null) {
+      return null;
+    }
+
+    final inactivity = inactivityChecker;
+    if (inactivity != null &&
+        !await inactivity.enforcePassengerInactivity(passenger.id)) {
       return null;
     }
 
@@ -89,10 +112,26 @@ class PassengerAuthenticationService {
   Future<AuthenticatedPassenger?> resolveActiveSession({
     required String passengerId,
     String? authMethod,
+    String? sessionId,
   }) async {
+    final inactivity = inactivityChecker;
+    if (inactivity != null &&
+        !await inactivity.enforcePassengerInactivity(passengerId)) {
+      return null;
+    }
     final passenger = await repository.findById(passengerId);
     if (passenger == null || !passenger.isActive) {
       return null;
+    }
+    if (sessionId != null) {
+      final sessions = sessionChecker;
+      if (sessions == null ||
+          !await sessions.isPassengerSessionActive(
+            passengerId: passengerId,
+            sessionId: sessionId,
+          )) {
+        return null;
+      }
     }
     if (authMethod == 'phone' &&
         (passenger.phoneE164 == null || passenger.phoneVerifiedAt == null)) {
@@ -107,6 +146,7 @@ class PassengerAuthenticationService {
       username: passenger.username,
       authMethod:
           authMethod ?? (passenger.username == null ? 'phone' : 'password'),
+      sessionId: sessionId,
     );
   }
 

@@ -26,11 +26,13 @@ class PassengerTokenPayload {
     required this.passengerId,
     required this.username,
     required this.authMethod,
+    this.sessionId,
   });
 
   final String passengerId;
   final String? username;
   final String authMethod;
+  final String? sessionId;
 }
 
 class PassengerTokenService {
@@ -46,6 +48,7 @@ class PassengerTokenService {
     required String passengerId,
     required String? username,
     String? authMethod,
+    String? sessionId,
   }) {
     final method = authMethod ?? (username == null ? 'phone' : 'password');
     final jwt = JWT(
@@ -53,6 +56,7 @@ class PassengerTokenService {
         'passengerId': passengerId,
         'username': username,
         'authMethod': method,
+        'sessionId': ?sessionId,
         'role': 'passenger',
       },
       subject: passengerId,
@@ -77,12 +81,18 @@ class PassengerTokenService {
       final passengerId = payload['passengerId'];
       final username = payload['username'];
       final authMethod = payload['authMethod'];
+      final sessionId = payload['sessionId'];
       if (passengerId is! String ||
           passengerId.isEmpty ||
           (username != null && (username is! String || username.isEmpty)) ||
           (authMethod != null &&
               authMethod != 'phone' &&
               authMethod != 'password') ||
+          (sessionId != null &&
+              (sessionId is! String ||
+                  !RegExp(
+                    r'^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}$',
+                  ).hasMatch(sessionId))) ||
           (username == null && authMethod != 'phone') ||
           payload['role'] != 'passenger') {
         return null;
@@ -94,6 +104,7 @@ class PassengerTokenService {
         authMethod: authMethod is String
             ? authMethod
             : (username == null ? 'phone' : 'password'),
+        sessionId: sessionId as String?,
       );
     } on JWTException {
       return null;

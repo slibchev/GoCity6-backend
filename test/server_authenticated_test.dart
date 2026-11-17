@@ -19,6 +19,8 @@ void main() {
   const port = '8082';
   const host = 'http://127.0.0.1:$port';
   const jwtSecret = 'city6-http-integration-test-only-secret';
+  const passengerRefreshSecret =
+      'city6-http-integration-refresh-secret-only-32';
   final configuredDbPort = int.tryParse(
     Platform.environment['CITY6_TEST_DB_PORT'] ?? '',
   );
@@ -67,6 +69,7 @@ void main() {
         'CITY6_DB_USER': configuredDbUser,
         'CITY6_DB_PASSWORD': testDbPassword,
         'CITY6_DRIVER_JWT_SECRET': jwtSecret,
+        'CITY6_PASSENGER_REFRESH_SECRET': passengerRefreshSecret,
         'CITY6_SMS_PROVIDER': 'mock',
         'CITY6_PHONE_RATE_LIMIT_SECRET': smsRateSecret,
         'CITY6_TEST_SMS_MOCK_SECRET': smsMockSecret,
@@ -222,6 +225,50 @@ void main() {
         parameters: {
           'rideOne': passengerRideOneId,
           'rideTwo': passengerRideTwoId,
+        },
+      );
+
+      await db.execute(
+        Sql.named('''
+          DELETE FROM passenger_activity_events
+          WHERE passenger_id IN (@passengerOne, @passengerTwo)
+        '''),
+        parameters: {
+          'passengerOne': passengerOneId,
+          'passengerTwo': passengerTwoId,
+        },
+      );
+      await db.execute(
+        Sql.named('''
+          DELETE FROM passenger_lifecycle_events
+          WHERE passenger_id IN (@passengerOne, @passengerTwo)
+        '''),
+        parameters: {
+          'passengerOne': passengerOneId,
+          'passengerTwo': passengerTwoId,
+        },
+      );
+      await db.execute(
+        Sql.named('''
+          DELETE FROM passenger_refresh_token_history
+          WHERE session_id IN (
+            SELECT session_id FROM passenger_sessions
+            WHERE passenger_id IN (@passengerOne, @passengerTwo)
+          )
+        '''),
+        parameters: {
+          'passengerOne': passengerOneId,
+          'passengerTwo': passengerTwoId,
+        },
+      );
+      await db.execute(
+        Sql.named('''
+          DELETE FROM passenger_sessions
+          WHERE passenger_id IN (@passengerOne, @passengerTwo)
+        '''),
+        parameters: {
+          'passengerOne': passengerOneId,
+          'passengerTwo': passengerTwoId,
         },
       );
 
@@ -820,6 +867,7 @@ void main() {
     });
     expect(loginBody['tokenType'], 'Bearer');
     final token = loginBody['token'] as String;
+    final refreshToken = loginBody['refreshToken'] as String;
 
     final session = await http.get(
       Uri.parse('$host/passenger/session'),
@@ -830,6 +878,67 @@ void main() {
       (jsonDecode(session.body) as Map<String, dynamic>)['authenticated'],
       isTrue,
     );
+
+    final requestId = const Uuid().v4();
+    final refreshBody = jsonEncode({
+      'refreshToken': refreshToken,
+      'refreshRequestId': requestId,
+    });
+    final refreshed = await http.post(
+      Uri.parse('$host/passenger/session/refresh'),
+      headers: {'Content-Type': 'application/json'},
+      body: refreshBody,
+    );
+    expect(refreshed.statusCode, 200, reason: refreshed.body);
+    final refreshedBody = jsonDecode(refreshed.body) as Map<String, dynamic>;
+    final retry = await http.post(
+      Uri.parse('$host/passenger/session/refresh'),
+      headers: {'Content-Type': 'application/json'},
+      body: refreshBody,
+    );
+    expect(retry.statusCode, 200, reason: retry.body);
+    expect(
+      (jsonDecode(retry.body) as Map<String, dynamic>)['refreshToken'],
+      refreshedBody['refreshToken'],
+    );
+
+    final activityId = const Uuid().v4();
+    final activityHeaders = {
+      'Authorization': 'Bearer ${refreshedBody['token']}',
+      'Content-Type': 'application/json',
+    };
+    final activityBody = jsonEncode({
+      'eventId': activityId,
+      'activityType': 'interaction',
+    });
+    final activity = await http.post(
+      Uri.parse('$host/passenger/session/activity'),
+      headers: activityHeaders,
+      body: activityBody,
+    );
+    expect(activity.statusCode, 200, reason: activity.body);
+    final activityRetry = await http.post(
+      Uri.parse('$host/passenger/session/activity'),
+      headers: activityHeaders,
+      body: activityBody,
+    );
+    expect(activityRetry.statusCode, 200, reason: activityRetry.body);
+    expect(
+      (jsonDecode(activityRetry.body) as Map<String, dynamic>)['duplicate'],
+      isTrue,
+    );
+
+    final logout = await http.post(
+      Uri.parse('$host/passenger/session/logout'),
+      headers: {'Content-Type': 'application/json'},
+      body: jsonEncode({'refreshToken': refreshedBody['refreshToken']}),
+    );
+    expect(logout.statusCode, 200, reason: logout.body);
+    final afterLogout = await http.get(
+      Uri.parse('$host/passenger/session'),
+      headers: activityHeaders,
+    );
+    expect(afterLogout.statusCode, 401);
   });
 
   test(
@@ -905,6 +1014,36 @@ void main() {
                 OR $challengePredicate
             '''),
             parameters: auditParams,
+          );
+          await tx.execute(
+            Sql.named('''
+              DELETE FROM passenger_activity_events
+              WHERE passenger_id = @passengerId
+            '''),
+            parameters: {'passengerId': passengerId},
+          );
+          await tx.execute(
+            Sql.named('''
+              DELETE FROM passenger_lifecycle_events
+              WHERE passenger_id = @passengerId
+            '''),
+            parameters: {'passengerId': passengerId},
+          );
+          await tx.execute(
+            Sql.named('''
+              DELETE FROM passenger_refresh_token_history
+              WHERE session_id IN (
+                SELECT session_id FROM passenger_sessions
+                WHERE passenger_id = @passengerId
+              )
+            '''),
+            parameters: {'passengerId': passengerId},
+          );
+          await tx.execute(
+            Sql.named('''
+              DELETE FROM passenger_sessions WHERE passenger_id = @passengerId
+            '''),
+            parameters: {'passengerId': passengerId},
           );
           await tx.execute(
             Sql.named('''

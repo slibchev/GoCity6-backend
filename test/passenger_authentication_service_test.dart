@@ -38,6 +38,31 @@ class _PhoneRestrictionChecker implements PassengerPhoneRestrictionChecker {
   }
 }
 
+class _InactivityChecker implements PassengerInactiveAccountChecker {
+  bool active = true;
+  int checks = 0;
+
+  @override
+  Future<bool> enforcePassengerInactivity(String passengerId) async {
+    checks++;
+    return active;
+  }
+}
+
+class _SessionChecker implements PassengerSessionChecker {
+  bool active = true;
+  int checks = 0;
+
+  @override
+  Future<bool> isPassengerSessionActive({
+    required String passengerId,
+    required String sessionId,
+  }) async {
+    checks++;
+    return active;
+  }
+}
+
 void main() {
   const passengerSecret = 'test-passenger-signing-secret';
   const driverSecret = 'test-driver-signing-secret';
@@ -312,4 +337,57 @@ void main() {
       expect(resolved.state, PassengerIdentityState.invalid);
     },
   );
+
+  test(
+    'six-month expiry is checked on password login and session restore',
+    () async {
+      final inactivity = _InactivityChecker()..active = false;
+      final sessionChecker = _SessionChecker();
+      final service = PassengerAuthenticationService(
+        repository: repository,
+        inactivityChecker: inactivity,
+        sessionChecker: sessionChecker,
+      );
+
+      expect(
+        await service.authenticate(
+          username: 'city6_passenger_01',
+          password: 'correct horse battery staple',
+        ),
+        isNull,
+      );
+      expect(
+        await service.resolveActiveSession(
+          passengerId: 'passenger-01',
+          sessionId: 'a9a1a948-a731-46c8-a181-036c14a1a8c8',
+        ),
+        isNull,
+      );
+      expect(inactivity.checks, 2);
+      expect(sessionChecker.checks, 0);
+    },
+  );
+
+  test('new session JWT requires an active persisted session', () async {
+    final inactivity = _InactivityChecker();
+    final sessionChecker = _SessionChecker()..active = false;
+    final service = PassengerAuthenticationService(
+      repository: repository,
+      inactivityChecker: inactivity,
+      sessionChecker: sessionChecker,
+    );
+
+    final oldToken = await service.resolveActiveSession(
+      passengerId: 'passenger-01',
+    );
+    final sessionToken = await service.resolveActiveSession(
+      passengerId: 'passenger-01',
+      sessionId: 'a9a1a948-a731-46c8-a181-036c14a1a8c8',
+    );
+
+    expect(oldToken?.id, 'passenger-01');
+    expect(sessionToken, isNull);
+    expect(inactivity.checks, 2);
+    expect(sessionChecker.checks, 1);
+  });
 }

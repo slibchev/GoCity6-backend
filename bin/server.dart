@@ -80,6 +80,9 @@ import 'package:gocity6_backend/auth/postgres_passenger_phone_policy_repository.
 import 'package:gocity6_backend/auth/passenger_phone_sms_auth_service.dart';
 import 'package:gocity6_backend/auth/passenger_sms_verification_provider.dart';
 import 'package:gocity6_backend/auth/postgres_passenger_sms_auth_repository.dart';
+import 'package:gocity6_backend/auth/passenger_session_service.dart';
+import 'package:gocity6_backend/auth/passenger_session_repository.dart';
+import 'package:gocity6_backend/auth/postgres_passenger_session_repository.dart';
 import 'package:gocity6_backend/dispatch/driver_state_service.dart';
 import 'package:gocity6_backend/dispatch/driver_work_state_repository.dart';
 import 'package:gocity6_backend/dispatch/postgres_driver_work_state_repository.dart';
@@ -446,6 +449,8 @@ void main(List<String> args) async {
   PassengerAuthenticationService? passengerAuthenticationService;
   PassengerTokenService? passengerTokenService;
   PassengerPhoneSmsAuthService? passengerPhoneSmsAuthService;
+  PassengerSessionService? passengerSessionService;
+  PostgresPassengerSessionRepository? passengerSessionRepository;
   DriverAssignedVehicleRepository? driverAssignedVehicleRepository;
   DriverShiftStartService? driverShiftStartService;
   DriverShiftEndService? driverShiftEndService;
@@ -604,12 +609,29 @@ void main(List<String> args) async {
     driverTokenService = DriverTokenService(secret: driverJwtSecret);
     final passengerPhonePolicyRepository =
         PostgresPassengerPhonePolicyRepository(database: databasePool);
+    final refreshSecret =
+        Platform.environment['CITY6_PASSENGER_REFRESH_SECRET'];
+    if (refreshSecret == null || refreshSecret.length < 32) {
+      throw StateError(
+        'CITY6_PASSENGER_REFRESH_SECRET must contain at least 32 characters.',
+      );
+    }
+    passengerSessionRepository = PostgresPassengerSessionRepository(
+      database: databasePool,
+    );
     passengerAuthenticationService = PassengerAuthenticationService(
       repository: PostgresPassengerAuthRepository(database: databasePool),
       phoneRestrictionChecker: passengerPhonePolicyRepository,
+      inactivityChecker: passengerSessionRepository,
+      sessionChecker: passengerSessionRepository,
     );
     passengerTokenService = PassengerTokenService(
       secret: derivePassengerTokenSecret(driverJwtSecret),
+    );
+    passengerSessionService = PassengerSessionService(
+      repository: passengerSessionRepository,
+      tokenService: passengerTokenService,
+      refreshSecret: refreshSecret,
     );
 
     final smsRateLimitSecret =
@@ -1177,6 +1199,26 @@ void main(List<String> args) async {
         );
       }
 
+      final sessions = passengerSessionService;
+      if (sessions != null) {
+        try {
+          final tokens = await sessions.createSession(passenger: passenger);
+          return Response.ok(
+            jsonEncode(tokens.toJson()),
+            headers: {
+              'Content-Type': 'application/json',
+              'Cache-Control': 'no-store',
+            },
+          );
+        } on PassengerSessionException {
+          return Response(
+            401,
+            body: jsonEncode({'error': 'Invalid username or password.'}),
+            headers: {'Content-Type': 'application/json'},
+          );
+        }
+      }
+
       return Response.ok(
         jsonEncode({
           'token': tokenService.createToken(
@@ -1239,6 +1281,197 @@ void main(List<String> args) async {
     } catch (_) {
       return Response.internalServerError(
         body: jsonEncode({'error': 'Passenger session could not be checked.'}),
+        headers: {'Content-Type': 'application/json'},
+      );
+    }
+  });
+
+  router.post('/passenger/session/refresh', (Request request) async {
+    final sessions = passengerSessionService;
+    if (sessions == null) {
+      return Response(
+        503,
+        body: jsonEncode({
+          'error': 'Passenger session renewal is unavailable.',
+        }),
+        headers: {'Content-Type': 'application/json'},
+      );
+    }
+    try {
+      final decoded = jsonDecode(await request.readAsString());
+      if (decoded is! Map<String, dynamic> ||
+          decoded['refreshToken'] is! String ||
+          decoded['refreshRequestId'] is! String) {
+        return Response(
+          400,
+          body: jsonEncode({
+            'error': 'refreshToken and refreshRequestId are required.',
+          }),
+          headers: {'Content-Type': 'application/json'},
+        );
+      }
+      final tokens = await sessions.refresh(
+        refreshToken: decoded['refreshToken'] as String,
+        refreshRequestId: decoded['refreshRequestId'] as String,
+      );
+      if (tokens == null) {
+        return Response(
+          401,
+          body: jsonEncode({'error': 'Invalid or expired Passenger session.'}),
+          headers: {
+            'Content-Type': 'application/json',
+            'Cache-Control': 'no-store',
+          },
+        );
+      }
+      return Response.ok(
+        jsonEncode(tokens.toJson()),
+        headers: {
+          'Content-Type': 'application/json',
+          'Cache-Control': 'no-store',
+        },
+      );
+    } on FormatException {
+      return Response(
+        400,
+        body: jsonEncode({'error': 'Invalid JSON body.'}),
+        headers: {'Content-Type': 'application/json'},
+      );
+    } catch (_) {
+      return Response.internalServerError(
+        body: jsonEncode({'error': 'Passenger session renewal failed.'}),
+        headers: {
+          'Content-Type': 'application/json',
+          'Cache-Control': 'no-store',
+        },
+      );
+    }
+  });
+
+  router.post('/passenger/session/logout', (Request request) async {
+    final sessions = passengerSessionService;
+    if (sessions == null) {
+      return Response(
+        503,
+        body: jsonEncode({
+          'error': 'Passenger session service is unavailable.',
+        }),
+        headers: {'Content-Type': 'application/json'},
+      );
+    }
+    try {
+      final decoded = jsonDecode(await request.readAsString());
+      if (decoded is! Map<String, dynamic> ||
+          decoded['refreshToken'] is! String) {
+        return Response(
+          400,
+          body: jsonEncode({'error': 'refreshToken is required.'}),
+          headers: {'Content-Type': 'application/json'},
+        );
+      }
+      await sessions.logout(refreshToken: decoded['refreshToken'] as String);
+      return Response.ok(
+        jsonEncode({'loggedOut': true}),
+        headers: {
+          'Content-Type': 'application/json',
+          'Cache-Control': 'no-store',
+        },
+      );
+    } on FormatException {
+      return Response(
+        400,
+        body: jsonEncode({'error': 'Invalid JSON body.'}),
+        headers: {'Content-Type': 'application/json'},
+      );
+    } catch (_) {
+      return Response.internalServerError(
+        body: jsonEncode({'error': 'Passenger logout failed.'}),
+        headers: {'Content-Type': 'application/json'},
+      );
+    }
+  });
+
+  router.post('/passenger/session/activity', (Request request) async {
+    final sessions = passengerSessionService;
+    if (sessions == null) {
+      return Response(
+        503,
+        body: jsonEncode({
+          'error': 'Passenger session service is unavailable.',
+        }),
+        headers: {'Content-Type': 'application/json'},
+      );
+    }
+    try {
+      final identity = await _passengerIdentityForRequest(
+        request: request,
+        authenticationService: passengerAuthenticationService,
+        tokenService: passengerTokenService,
+      );
+      final identityError = _passengerIdentityError(identity);
+      if (identityError != null) return identityError;
+      final passenger = identity.passenger;
+      if (passenger == null) {
+        return Response(
+          401,
+          body: jsonEncode({'error': 'Authentication required.'}),
+          headers: {'Content-Type': 'application/json'},
+        );
+      }
+      final decoded = jsonDecode(await request.readAsString());
+      if (decoded is! Map<String, dynamic> ||
+          decoded['eventId'] is! String ||
+          decoded['activityType'] is! String) {
+        return Response(
+          400,
+          body: jsonEncode({'error': 'eventId and activityType are required.'}),
+          headers: {'Content-Type': 'application/json'},
+        );
+      }
+      final result = await sessions.recordActivity(
+        passengerId: passenger.id,
+        sessionId: passenger.sessionId,
+        eventId: decoded['eventId'] as String,
+        activityType: decoded['activityType'] as String,
+      );
+      switch (result) {
+        case PassengerActivityResult.recorded:
+        case PassengerActivityResult.duplicate:
+          return Response.ok(
+            jsonEncode({
+              'recorded': true,
+              'duplicate': result == PassengerActivityResult.duplicate,
+            }),
+            headers: {
+              'Content-Type': 'application/json',
+              'Cache-Control': 'no-store',
+            },
+          );
+        case PassengerActivityResult.invalid:
+          return Response(
+            400,
+            body: jsonEncode({'error': 'Invalid activity event.'}),
+            headers: {'Content-Type': 'application/json'},
+          );
+        case PassengerActivityResult.inactive:
+        case PassengerActivityResult.restricted:
+          return Response(
+            401,
+            body: jsonEncode({'error': 'Passenger session is inactive.'}),
+            headers: {'Content-Type': 'application/json'},
+          );
+      }
+    } on FormatException {
+      return Response(
+        400,
+        body: jsonEncode({'error': 'Invalid JSON body.'}),
+        headers: {'Content-Type': 'application/json'},
+      );
+    } catch (_) {
+      return Response.internalServerError(
+        body: jsonEncode({
+          'error': 'Passenger activity could not be recorded.',
+        }),
         headers: {'Content-Type': 'application/json'},
       );
     }
@@ -1350,8 +1583,8 @@ void main(List<String> args) async {
     String challengeId,
   ) async {
     final service = passengerPhoneSmsAuthService;
-    final tokenService = passengerTokenService;
-    if (service == null || tokenService == null) {
+    final sessions = passengerSessionService;
+    if (service == null || sessions == null) {
       return smsUnavailableResponse();
     }
     try {
@@ -1368,21 +1601,15 @@ void main(List<String> args) async {
         code: decoded['code'] as String,
         ipAddress: smsClientAddress(request),
       );
+      final tokens = await sessions.createSession(
+        passenger: AuthenticatedPassenger(
+          id: identity.passengerId,
+          username: identity.username,
+          authMethod: 'phone',
+        ),
+      );
       return Response.ok(
-        jsonEncode({
-          'token': tokenService.createToken(
-            passengerId: identity.passengerId,
-            username: identity.username,
-            authMethod: 'phone',
-          ),
-          'tokenType': 'Bearer',
-          'expiresInSeconds': tokenService.tokenLifetime.inSeconds,
-          'passenger': {
-            'id': identity.passengerId,
-            'username': identity.username,
-            'authMethod': 'phone',
-          },
-        }),
+        jsonEncode(tokens.toJson()),
         headers: {
           'Content-Type': 'application/json',
           'Cache-Control': 'no-store',
@@ -1390,6 +1617,12 @@ void main(List<String> args) async {
       );
     } on PassengerPhoneSmsException catch (error) {
       return smsErrorResponse(error);
+    } on PassengerSessionException {
+      return Response(
+        401,
+        body: jsonEncode({'error': 'Passenger session is inactive.'}),
+        headers: {'Content-Type': 'application/json'},
+      );
     } on FormatException {
       return Response(
         400,
@@ -3063,6 +3296,20 @@ void main(List<String> args) async {
     print('Recovered pending ride dispatch events: $recoveredDispatches');
   }
 
+  final passengerLifecycleRepository = passengerSessionRepository;
+  if (passengerLifecycleRepository != null) {
+    try {
+      final count = await passengerLifecycleRepository.deactivateDuePassengers(
+        now: DateTime.now().toUtc(),
+        batchSize: 500,
+      );
+      print('Inactive Passenger profiles deactivated: $count');
+    } catch (error, stackTrace) {
+      print('Passenger inactivity startup scan failed: $error');
+      print(stackTrace);
+    }
+  }
+
   final continuationWorker = dispatchContinuationOutboxWorker;
   final server = await shelf_io.serve(handler, InternetAddress.anyIPv4, port);
 
@@ -3106,9 +3353,11 @@ void main(List<String> args) async {
   if (timeoutProcessor != null ||
       waitingBoardService != null ||
       rideExpirationService != null ||
-      continuationWorker != null) {
+      continuationWorker != null ||
+      passengerLifecycleRepository != null) {
     var scanRunning = false;
     var lastWaitingBoardScanAt = DateTime.now().toUtc();
+    var lastPassengerCleanupAt = DateTime.now().toUtc();
 
     Timer.periodic(const Duration(seconds: 1), (_) async {
       if (scanRunning) {
@@ -3119,6 +3368,21 @@ void main(List<String> args) async {
 
       try {
         final now = DateTime.now().toUtc();
+        if (passengerLifecycleRepository != null &&
+            now.difference(lastPassengerCleanupAt) >=
+                const Duration(minutes: 5)) {
+          lastPassengerCleanupAt = now;
+          try {
+            final count = await passengerLifecycleRepository
+                .deactivateDuePassengers(now: now, batchSize: 500);
+            if (count > 0) {
+              print('Inactive Passenger profiles deactivated: $count');
+            }
+          } catch (error, stackTrace) {
+            print('Passenger inactivity scan failed: $error');
+            print(stackTrace);
+          }
+        }
         if (rideExpirationService != null) {
           try {
             final result = await rideExpirationService.processDueRides();

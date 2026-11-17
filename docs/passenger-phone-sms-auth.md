@@ -69,6 +69,7 @@ Successful response (`200`):
   "token":"<Passenger JWT>",
   "tokenType":"Bearer",
   "expiresInSeconds":43200,
+  "refreshToken":"<opaque refresh token>",
   "passenger":{"id":"<stable-id>","username":null,"authMethod":"phone"}
 }
 ```
@@ -77,7 +78,12 @@ Existing active, already verified phone identities reuse the same Passenger ID.
 An unverified administrative phone assignment is never automatically linked
 after OTP verification. The existing `/passenger/session` returns the database
 username where one exists and includes `authMethod: "phone"` for a phone login.
-The Passenger JWT remains a 12-hour access token in this stage.
+The Passenger JWT remains a 12-hour access token. A successful legacy
+username/password login returns the same response fields plus a refresh token;
+the Passenger identity fields and existing access-token behavior remain
+compatible. New access tokens bind to a server-side session. Older Passenger
+JWTs without a session claim remain accepted until they expire, subject to the
+current account and phone policy checks.
 
 Invalid, expired, restricted, disabled, consumed, or conflicting challenges
 fail generically (`401` or `404`). `429` indicates persistent rate limiting;
@@ -147,28 +153,97 @@ the database is `city6_test:5433`, and prints the one-challenge test code only
 to the local terminal. Phone numbers are not command-line arguments; neither
 phone numbers nor codes are written to Backend logs or returned by the API.
 
-## Session renewal and phone reassignment
+## Long-lived sessions and API
 
-The 12-hour Passenger JWT is deliberately not made permanent. Long-lived login
-needs a separate refresh-token stage: opaque random refresh token, only its
-SHA-256/HMAC digest stored in PostgreSQL, token family and device/session IDs,
-atomic one-time rotation, reuse-triggered family revocation, logout/revoke
-operations, and secure Flutter storage. Proposed contract is
-`POST /passenger/session/refresh` with a refresh token and a response containing
-a new 12-hour access JWT plus a rotated refresh token. Product approval is still
-needed for refresh lifetime and the absolute session cap (suggested 30-day
-sliding lifetime with a 90-day absolute cap); this stage does not implement it.
+Migration 028 adds durable Passenger sessions. Access JWTs last 12 hours; the
+opaque refresh token has no idle/absolute expiry of its own and is revoked by
+logout, inactivity expiry, or detected old-generation replay. A separately
+protected server secret `CITY6_PASSENGER_REFRESH_SECRET` is required in the
+Backend environment and must be at least 32 characters. Keep it stable and back
+it up securely: changing it makes stored refresh-token digests unverifiable.
+The code derives separate HMAC domains for refresh-token digests and rotated
+successors. Neither plaintext refresh tokens nor OTP codes are stored.
 
-An active verified number restores only the Passenger row currently linked to
-it. Verification never transfers a prior account's ride history based on an
-old phone audit entry. After an administrator unlinks or reassigns a number,
-the next verification may create a separate Passenger identity; recovery of the
-former profile needs an explicit, separately authenticated recovery policy.
+### `POST /passenger/session/refresh`
+
+Request:
+
+```json
+{"refreshToken":"<current opaque token>","refreshRequestId":"<client UUID>"}
+```
+
+Success (`200`) returns the same token response shape as login, including a new
+12-hour access JWT and the rotated refresh token. The client must persist one
+`refreshRequestId` with the old refresh token before sending the request. If
+the HTTP reply is lost, it retries the exact same request body. The backend
+reconstructs the same successor from the old token, request ID, session
+generation, and server HMAC key, so it can return the same refresh token
+without persisting plaintext. A different request ID for an already consumed
+token conflicts; the client must not invent a new ID on retry. The immediate
+previous generation is retained for this one idempotent retry window. Replay of
+an older generation revokes the session. The refresh token remains a bearer
+credential, so the client must keep it in OS-protected storage and remove it
+after logout.
+
+### `POST /passenger/session/logout`
+
+Request: `{"refreshToken":"<current token>"}`. Success (`200`) is
+`{"loggedOut":true}` and is idempotent. It revokes the token's session; access
+JWTs carrying that session ID stop working immediately. Legacy JWTs without a
+session ID remain valid only until their original short expiry.
+
+### `POST /passenger/session/activity`
+
+Requires `Authorization: Bearer <access JWT>`.
+
+```json
+{"eventId":"<client UUID>","activityType":"interaction"}
+```
+
+`activityType` is `interaction` or an explicit app `foreground` event. Success
+is `{"recorded":true,"duplicate":false}`; reusing the same event ID and
+payload returns `duplicate:true`. GET/polling, session restoration, login
+refresh, and technical background work do not advance meaningful activity.
+Clients should send this operation only for genuine user engagement, not for
+periodic foreground checks.
+
+### Six-calendar-month inactivity
+
+The six-month deadline is calculated from the last meaningful activity using
+server UTC time and calendar-month arithmetic (clamped to the last valid day of
+the target month). Login, successful SMS verification, explicit activity, and
+session restoration all check the deadline. All authenticated API identity
+resolution checks it before accepting a session, so an account is rejected at
+the deadline even if the cleanup worker has not run. Refresh, polling, and
+technical requests do not move the deadline. A startup cleanup scan and a
+five-minute worker batch provide eventual database cleanup; enforcement does
+not depend on that worker.
+
+On inactivity expiry, the Passenger is marked disabled, sessions are revoked,
+and `phone_e164`/`phone_verified_at` are cleared. The Passenger ID, rides, and
+ride history are preserved. A later OTP verification may create a new Passenger
+ID for the released number; it does not transfer the older ID's rides. Recovery
+of that old identity requires a separate policy. A recycled mobile number can
+be reassigned by a carrier, so ownership of the number at a later date does not
+prove ownership of the former profile. This account-recovery risk must be
+resolved before public launch.
+
+The phone field is removed from the expired profile and resolved SMS challenge
+rows. The following existing records may still retain full E.164 numbers:
+active administrative phone restrictions (needed to prevent restriction
+evasion), `passenger_phone_restriction_audit`, and
+`passenger_phone_identity_audit`. SMS verification audit and activity/session
+tables store keyed phone digests or IDs rather than full phone values. These
+exceptions need a documented legal retention period, access controls, and a
+future auditable purge/retention procedure; this migration does not erase those
+records.
 
 ## Migration and test status
 
-`migrations/027_passenger_phone_only_sms_auth.sql` is new and unapplied. It
-allows phone-only rows without fake credentials and adds challenges, persistent
-HMAC rate buckets, and verification audit. DB tests require explicit
+`migrations/027_passenger_phone_only_sms_auth.sql` allows phone-only rows
+without fake credentials and adds challenges, persistent HMAC rate buckets,
+and verification audit. `migrations/028_passenger_long_lived_sessions_and_inactivity.sql`
+adds refresh sessions, idempotent rotation history, activity timestamps and
+events, and inactivity lifecycle fields. Apply migration 028 after 027. DB tests require explicit
 `CITY6_TEST_DB_PORT=5433`, `CITY6_TEST_DB_NAME=city6_test` (the test code fixes
 the database name), and test-only credentials. No test operation uses port 5432.
