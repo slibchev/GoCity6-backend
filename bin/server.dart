@@ -11,6 +11,8 @@ import 'package:shelf/shelf_io.dart' as shelf_io;
 
 import 'package:shelf_router/shelf_router.dart';
 
+import 'package:gocity6_backend/server_bind_address.dart';
+
 import 'package:gocity6_backend/ride/assigned_driver_info_service.dart';
 
 import 'package:gocity6_backend/ride/in_memory_ride_request_repository.dart';
@@ -3280,6 +3282,9 @@ void main(List<String> args) async {
       .addHandler(router.call);
 
   final port = int.tryParse(Platform.environment['PORT'] ?? '') ?? 8080;
+  final bindAddress = serverBindAddress(
+    Platform.environment['CITY6_BIND_ADDRESS'],
+  );
   final penaltyRecoveryService = ignoredOfferPenaltyService;
 
   if (penaltyRecoveryService != null) {
@@ -3311,7 +3316,7 @@ void main(List<String> args) async {
   }
 
   final continuationWorker = dispatchContinuationOutboxWorker;
-  final server = await shelf_io.serve(handler, InternetAddress.anyIPv4, port);
+  final server = await shelf_io.serve(handler, bindAddress, port);
 
   print('Server listening on port ${server.port}');
   final timeoutProcessor = rideOfferTimeoutProcessor;
