@@ -40,6 +40,28 @@ postmaster, единствения loopback listener и чрез read-only Postg
 command-line arguments и не се отпечатват. В PostgreSQL се записват bcrypt
 hash-ове.
 
+След одобрено създаване на профилите собственикът може да отвори локалния
+Windows Forms прозорец:
+
+```powershell
+powershell.exe -NoProfile -STA -ExecutionPolicy Bypass -File .\tool\show-city6-e2e-driver-credentials.ps1
+```
+
+Инструментът чете само фиксирания DPAPI файл за двата E2E Driver профила.
+Паролите остават скрити, докато собственикът натисне `Reveal` за съответния
+username. Натискайте `Reveal` само локално, когато няма активно screen sharing,
+екранен запис или друго заснемане. Не правете screenshots и не създавайте
+текстови копия; пазете credentials само в съществуващия защитен DPAPI файл.
+Те се показват само в локалния прозорец; скриптът не ги отпечатва,
+не ги записва във файл и не ги поставя в clipboard. При липсващ файл прозорецът
+съобщава, че credentials още не са създадени. При грешен Windows user context,
+невалиден файл или неуспешно DPAPI декриптиране се отказва без промяна на файла.
+За DPAPI тестовете без постоянни credentials използвайте:
+
+```powershell
+powershell.exe -NoProfile -STA -ExecutionPolicy Bypass -File .\tool\show-city6-e2e-driver-credentials.ps1 -SelfTest
+```
+
 Очакваните Driver ID-та са тези от allowlist-а на тестовия penalty reset tool;
 username-ите са `CITY6_E2E_DRIVER_1` и `CITY6_E2E_DRIVER_2`. Автомобилите имат
 отделни test-only ID и synthetic plate стойности. Seeder-ът не създава смени,
