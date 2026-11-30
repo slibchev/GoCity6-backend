@@ -119,13 +119,25 @@ foreach ($name in @(
     'CITY6_PHONE_RATE_LIMIT_SECRET',
     'CITY6_TEST_SMS_MOCK_SECRET',
     'CITY6_PASSENGER_REFRESH_SECRET',
-    'CITY6_DRIVER_JWT_SECRET'
+    'CITY6_DRIVER_JWT_SECRET',
+    'CITY6_GOOGLE_MAPS_API_KEY'
 )) {
     if (-not $protected.ContainsKey($name) -or
         $protected[$name] -isnot [System.Security.SecureString]) {
         Stop-SafeStart 'The test-only secret store is missing a required protected value.'
     }
     $value = [Net.NetworkCredential]::new('', $protected[$name]).Password
+    if ($name -eq 'CITY6_GOOGLE_MAPS_API_KEY') {
+        if ($value.Length -lt 20 -or
+            $value.Length -gt 512 -or
+            $value -eq 'TEST_ONLY_DISABLED_NO_GOOGLE_REQUESTS' -or
+            $value -notmatch '^[!-~]+$') {
+            Stop-SafeStart 'The protected test-only Google Maps API key is invalid.'
+        }
+        Set-Item -Path 'Env:GOOGLE_MAPS_API_KEY' -Value $value | Out-Null
+        $value = $null
+        continue
+    }
     if ($value.Length -lt 32) {
         Stop-SafeStart 'A test-only secret does not meet the Backend minimum length.'
     }
@@ -143,7 +155,6 @@ $env:CITY6_DB_PASSWORD = [IO.File]::ReadAllText($runnerPasswordPath).Trim()
 $env:CITY6_SMS_PROVIDER = 'mock'
 $env:PORT = '8082'
 $env:CITY6_BIND_ADDRESS = '127.0.0.1'
-$env:GOOGLE_MAPS_API_KEY = 'TEST_ONLY_DISABLED_NO_GOOGLE_REQUESTS'
 foreach ($name in @('TWILIO_API_KEY_SID','TWILIO_API_KEY_SECRET','TWILIO_VERIFY_SERVICE_SID')) {
     Remove-Item -Path "Env:$name" -ErrorAction SilentlyContinue
 }
