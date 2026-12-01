@@ -1784,6 +1784,15 @@ void main(List<String> args) async {
             }),
             headers: {'Content-Type': 'application/json'},
           );
+        case DriverShiftEndFailure.activeRide:
+          return Response(
+            409,
+            body: jsonEncode({
+              'code': 'activeRide',
+              'error': 'Driver has an active ride.',
+            }),
+            headers: {'Content-Type': 'application/json'},
+          );
       }
     } catch (error) {
       print('Driver shift end error: $error');

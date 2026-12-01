@@ -238,6 +238,7 @@ class PostgresDriverShiftRepository implements DriverShiftRepository {
       final currentResult = await transaction.execute(
         Sql.named('''
           SELECT
+            s.driver_id,
             s.started_at,
             q.has_pending_offer,
             q.pending_break_request_id,
@@ -265,6 +266,27 @@ class PostgresDriverShiftRepository implements DriverShiftRepository {
           endedAt,
           'endedAt',
           'Shift cannot end before it started.',
+        );
+      }
+
+      // Active-ride acceptance paths serialize on the shift and queue rows.
+      // Keep this as a plain MVCC read after locking s and q: taking a ride
+      // row lock here would reverse their ride-first lock order and could
+      // deadlock. If acceptance owns the locks first, this read sees it;
+      // if End Shift owns them first, acceptance later finds no active shift.
+      final activeRideResult = await transaction.execute(
+        Sql.named('''
+          SELECT 1
+          FROM rides
+          WHERE assigned_driver_id = @driverId
+            AND status IN ('accepted', 'driverArriving', 'inProgress')
+          LIMIT 1
+        '''),
+        parameters: {'driverId': current['driver_id']},
+      );
+      if (activeRideResult.isNotEmpty) {
+        throw const DriverShiftEndConflictException(
+          DriverShiftEndConflict.activeRide,
         );
       }
 

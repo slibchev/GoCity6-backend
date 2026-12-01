@@ -1237,4 +1237,244 @@ void main() {
       });
     },
   );
+
+  test(
+    'End Shift returns 409 for an accepted ride without changing state',
+    () async {
+      final fixture = await _createEndShiftHttpFixture(db);
+      final rideId = const Uuid().v4();
+      final now = DateTime.now().toUtc();
+
+      try {
+        await db.execute(
+          Sql.named('''
+          INSERT INTO rides (
+            id, pickup, destination, passengers, requested_at, status,
+            assigned_driver_id, assigned_vehicle_id,
+            manual_acceptance_shift_id,
+            manual_acceptance_queue_priority_since
+          ) VALUES (
+            @rideId, 'D05 pickup', 'D05 destination', 1, @now, 'accepted',
+            @driverId, @vehicleId, @shiftId, @now
+          )
+        '''),
+          parameters: {
+            'rideId': rideId,
+            'now': now,
+            'driverId': fixture.driverId,
+            'vehicleId': fixture.vehicleId,
+            'shiftId': fixture.shiftId,
+          },
+        );
+        await db.execute(
+          Sql.named('''
+          UPDATE driver_queue_states
+          SET availability = 'busy'
+          WHERE shift_id = @shiftId
+        '''),
+          parameters: {'shiftId': fixture.shiftId},
+        );
+
+        final shiftBefore = await db.execute(
+          Sql.named('''
+          SELECT md5(to_jsonb(s)::text)
+          FROM driver_shifts s WHERE id = @shiftId
+        '''),
+          parameters: {'shiftId': fixture.shiftId},
+        );
+        final queueBefore = await db.execute(
+          Sql.named('''
+          SELECT md5(to_jsonb(q)::text)
+          FROM driver_queue_states q WHERE shift_id = @shiftId
+        '''),
+          parameters: {'shiftId': fixture.shiftId},
+        );
+        final rideBefore = await db.execute(
+          Sql.named('''
+          SELECT md5(to_jsonb(r)::text)
+          FROM rides r WHERE id = @rideId
+        '''),
+          parameters: {'rideId': rideId},
+        );
+        final dispatchBefore = await db.execute(
+          Sql.named('''
+          SELECT COALESCE(
+            (SELECT md5(to_jsonb(d)::text)
+             FROM driver_dispatch_states d WHERE driver_id = @driverId),
+            'none'
+          )
+        '''),
+          parameters: {'driverId': fixture.driverId},
+        );
+
+        final token = DriverTokenService(
+          secret: jwtSecret,
+        ).createToken(driverId: fixture.driverId, username: fixture.username);
+        final response = await http.post(
+          Uri.parse('$host/driver/shift/end'),
+          headers: {'Authorization': 'Bearer $token'},
+        );
+
+        expect(response.statusCode, 409, reason: response.body);
+        expect(jsonDecode(response.body)['code'], 'activeRide');
+
+        final shiftAfter = await db.execute(
+          Sql.named('''
+          SELECT md5(to_jsonb(s)::text)
+          FROM driver_shifts s WHERE id = @shiftId
+        '''),
+          parameters: {'shiftId': fixture.shiftId},
+        );
+        final queueAfter = await db.execute(
+          Sql.named('''
+          SELECT md5(to_jsonb(q)::text)
+          FROM driver_queue_states q WHERE shift_id = @shiftId
+        '''),
+          parameters: {'shiftId': fixture.shiftId},
+        );
+        final rideAfter = await db.execute(
+          Sql.named('''
+          SELECT md5(to_jsonb(r)::text)
+          FROM rides r WHERE id = @rideId
+        '''),
+          parameters: {'rideId': rideId},
+        );
+        final dispatchAfter = await db.execute(
+          Sql.named('''
+          SELECT COALESCE(
+            (SELECT md5(to_jsonb(d)::text)
+             FROM driver_dispatch_states d WHERE driver_id = @driverId),
+            'none'
+          )
+        '''),
+          parameters: {'driverId': fixture.driverId},
+        );
+
+        expect(shiftAfter.single[0], shiftBefore.single[0]);
+        expect(queueAfter.single[0], queueBefore.single[0]);
+        expect(rideAfter.single[0], rideBefore.single[0]);
+        expect(dispatchAfter.single[0], dispatchBefore.single[0]);
+
+        final authenticatedRead = await http.get(
+          Uri.parse('$host/driver/state'),
+          headers: {'Authorization': 'Bearer $token'},
+        );
+        expect(authenticatedRead.statusCode, 200);
+      } finally {
+        await db.execute(
+          Sql.named('DELETE FROM rides WHERE id = @rideId'),
+          parameters: {'rideId': rideId},
+        );
+        await _deleteEndShiftHttpFixture(db, fixture);
+      }
+    },
+  );
+
+  test('successful End Shift keeps the Driver JWT valid', () async {
+    final fixture = await _createEndShiftHttpFixture(db);
+    final token = DriverTokenService(secret: jwtSecret)
+        .createToken(driverId: fixture.driverId, username: fixture.username);
+
+    try {
+      final response = await http.post(
+        Uri.parse('$host/driver/shift/end'),
+        headers: {'Authorization': 'Bearer $token'},
+      );
+      expect(response.statusCode, 200, reason: response.body);
+
+      final repeated = await http.post(
+        Uri.parse('$host/driver/shift/end'),
+        headers: {'Authorization': 'Bearer $token'},
+      );
+      expect(repeated.statusCode, 409, reason: repeated.body);
+      expect(jsonDecode(repeated.body)['code'], 'noActiveShift');
+    } finally {
+      await _deleteEndShiftHttpFixture(db, fixture);
+    }
+  });
+}
+
+class _EndShiftHttpFixture {
+  const _EndShiftHttpFixture({
+    required this.driverId,
+    required this.username,
+    required this.vehicleId,
+    required this.shiftId,
+  });
+
+  final String driverId;
+  final String username;
+  final String vehicleId;
+  final String shiftId;
+}
+
+Future<_EndShiftHttpFixture> _createEndShiftHttpFixture(Connection db) async {
+  final id = const Uuid().v4();
+  final fixture = _EndShiftHttpFixture(
+    driverId: 'd05-driver-$id',
+    username: 'd05-http-$id',
+    vehicleId: 'd05-vehicle-$id',
+    shiftId: 'd05-shift-$id',
+  );
+  final now = DateTime.now().toUtc();
+
+  await db.execute(
+    Sql.named('''
+      INSERT INTO drivers (
+        id, username, password_hash, first_name, last_name, phone, created_at
+      ) VALUES (
+        @id, @username, 'test', 'D05', 'Test Driver', '000', @now
+      )
+    '''),
+    parameters: {
+      'id': fixture.driverId,
+      'username': fixture.username,
+      'now': now,
+    },
+  );
+  await db.execute(
+    Sql.named('''
+      INSERT INTO vehicles (id, plate_number, created_at)
+      VALUES (@id, @plate, @now)
+    '''),
+    parameters: {
+      'id': fixture.vehicleId,
+      'plate': fixture.vehicleId,
+      'now': now,
+    },
+  );
+  await PostgresDriverShiftRepository(database: db).startShift(
+    shiftId: fixture.shiftId,
+    driverId: fixture.driverId,
+    vehicleId: fixture.vehicleId,
+    startedAt: now,
+  );
+
+  return fixture;
+}
+
+Future<void> _deleteEndShiftHttpFixture(
+  Connection db,
+  _EndShiftHttpFixture fixture,
+) async {
+  await db.execute(
+    Sql.named('DELETE FROM driver_queue_states WHERE shift_id = @id'),
+    parameters: {'id': fixture.shiftId},
+  );
+  await db.execute(
+    Sql.named('DELETE FROM driver_shifts WHERE id = @id'),
+    parameters: {'id': fixture.shiftId},
+  );
+  await db.execute(
+    Sql.named('DELETE FROM driver_dispatch_states WHERE driver_id = @id'),
+    parameters: {'id': fixture.driverId},
+  );
+  await db.execute(
+    Sql.named('DELETE FROM vehicles WHERE id = @id'),
+    parameters: {'id': fixture.vehicleId},
+  );
+  await db.execute(
+    Sql.named('DELETE FROM drivers WHERE id = @id'),
+    parameters: {'id': fixture.driverId},
+  );
 }

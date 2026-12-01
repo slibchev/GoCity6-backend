@@ -1,7 +1,7 @@
 import 'active_driver_shift.dart';
 import 'driver_queue_state.dart';
 
-enum DriverShiftEndConflict { pendingBreakScheduled }
+enum DriverShiftEndConflict { pendingBreakScheduled, activeRide }
 
 class DriverShiftEndConflictException implements Exception {
   final DriverShiftEndConflict conflict;

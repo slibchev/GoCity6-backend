@@ -1,7 +1,7 @@
 import 'driver_dispatch_policy_service.dart';
 import 'driver_shift_repository.dart';
 
-enum DriverShiftEndFailure { noActiveShift, pendingBreakScheduled }
+enum DriverShiftEndFailure { noActiveShift, pendingBreakScheduled, activeRide }
 
 class DriverShiftEndException implements Exception {
   final DriverShiftEndFailure failure;
@@ -41,6 +41,9 @@ class DriverShiftEndService {
         throw const DriverShiftEndException(
           DriverShiftEndFailure.pendingBreakScheduled,
         );
+      }
+      if (error.conflict == DriverShiftEndConflict.activeRide) {
+        throw const DriverShiftEndException(DriverShiftEndFailure.activeRide);
       }
       rethrow;
     }
