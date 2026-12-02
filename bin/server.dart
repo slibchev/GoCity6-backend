@@ -12,6 +12,11 @@ import 'package:shelf/shelf_io.dart' as shelf_io;
 import 'package:shelf_router/shelf_router.dart';
 
 import 'package:gocity6_backend/server_bind_address.dart';
+import 'package:gocity6_backend/admin_auth/admin_auth_routes.dart';
+import 'package:gocity6_backend/admin_auth/admin_authentication_service.dart';
+import 'package:gocity6_backend/admin_auth/admin_security.dart';
+import 'package:gocity6_backend/admin_auth/argon2_admin_password_hasher.dart';
+import 'package:gocity6_backend/admin_auth/postgres_admin_auth_repository.dart';
 
 import 'package:gocity6_backend/ride/assigned_driver_info_service.dart';
 
@@ -491,6 +496,8 @@ void main(List<String> args) async {
   GoogleReverseGeocoder? pickupReverseGeocoder;
 
   late final Pool databasePool;
+  AdminSecurityConfiguration? adminSecurityConfiguration;
+  AdminAuthenticationService? adminAuthenticationService;
 
   if (rideStorage == 'postgres') {
     final databasePassword = Platform.environment['CITY6_DB_PASSWORD'];
@@ -675,6 +682,29 @@ void main(List<String> args) async {
         provider: smsProvider,
         rateLimitSecret: smsRateLimitSecret,
       );
+    }
+
+    try {
+      final configuration = AdminSecurityConfiguration.fromEnvironment(
+        Platform.environment,
+      );
+      final adminRepository = PostgresAdminAuthRepository(
+        database: databasePool,
+      );
+      if (!await adminRepository.isSchemaReady()) {
+        throw StateError('Admin authentication schema is unavailable.');
+      }
+      adminAuthenticationService = await AdminAuthenticationService.create(
+        repository: adminRepository,
+        passwordHasher: Argon2AdminPasswordHasher(),
+        csrfSecret: configuration.csrfSecret,
+      );
+      adminSecurityConfiguration = configuration;
+      print('Admin authentication security: configured.');
+    } on Object {
+      // Admin configuration is deliberately isolated from legacy endpoints.
+      // Keep the Admin namespace disabled and never log configuration values.
+      print('Admin authentication security: unavailable; Admin API disabled.');
     }
 
     print('Ride storage: PostgreSQL');
@@ -3285,10 +3315,23 @@ void main(List<String> args) async {
     statusService: driverOfferStatusService,
   );
 
-  final handler = Pipeline()
+  final legacyHandler = Pipeline()
       .addMiddleware(logRequests())
       .addMiddleware(corsMiddleware())
       .addHandler(router.call);
+  final adminHandler = createAdminAuthHandler(
+    service: adminAuthenticationService,
+    configuration: adminSecurityConfiguration,
+  );
+  FutureOr<Response> handler(Request request) {
+    final path = request.url.path;
+    final isAdminNamespace =
+        path == 'admin/v1' ||
+        path == '/admin/v1' ||
+        path.startsWith('admin/v1/') ||
+        path.startsWith('/admin/v1/');
+    return isAdminNamespace ? adminHandler(request) : legacyHandler(request);
+  }
 
   final port = int.tryParse(Platform.environment['PORT'] ?? '') ?? 8080;
   final bindAddress = serverBindAddress(

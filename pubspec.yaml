@@ -13,6 +13,7 @@ dependencies:
   dlibphonenumber: ^1.1.76
   http: ^1.6.0
   postgres: ^3.5.17
+  serverpod_argon2: ^0.1.0
   shelf: ^1.4.2
   shelf_router: ^1.1.2
   uuid: ^4.6.0
